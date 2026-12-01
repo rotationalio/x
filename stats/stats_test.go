@@ -35,7 +35,7 @@ func loadTestData() {
 		testInts = make([]int64, testN)
 		testDurations = make([]time.Duration, testN)
 
-		for i := 0; i < testN; i++ {
+		for i := range testN {
 			testFloats[i] = r.NormFloat64()
 			testInts[i] = r.Int63n(2400) + 320
 			testDurations[i] = time.Duration(testFloats[i]*103.5+1200.00) * time.Millisecond
@@ -132,6 +132,70 @@ func TestNoOverflow(t *testing.T) {
 		assert.GreaterEqual(t, 0.0, stats.StdDev())
 		assert.GreaterEqual(t, 0.0, stats.Variance())
 		assert.Equal(t, time.Duration(n-1)*time.Second, stats.Range())
+	})
+}
+
+// Integer summaries must not narrow totals and ranges or round persisted extrema.
+func TestIntegerRegressions(t *testing.T) {
+	t.Run("AppendNegative", func(t *testing.T) {
+		var src, dst stats.Statistics[int64]
+		src.Update(-8, -3)
+
+		dst.Append(&src)
+
+		assert.Equal(t, int64(-3), dst.Maximum(),
+			"an empty destination must adopt the source's negative maximum, not keep zero")
+	})
+
+	t.Run("Total", func(t *testing.T) {
+		var s stats.Statistics[uint8]
+		s.Update(255, 255)
+
+		assert.Equal(t, float64(510), s.Total(),
+			"the total must represent 255 + 255 without narrowing to uint8")
+	})
+
+	t.Run("Range", func(t *testing.T) {
+		var s stats.Statistics[int8]
+		s.Update(-128, 127)
+
+		assert.Equal(t, float64(255), s.Range(),
+			"the range must represent the full difference without narrowing to int8")
+	})
+
+	// These odd extrema cannot be represented exactly as float64.
+	want := [2]int64{-(1<<53 + 1), 1<<53 + 1}
+	var src stats.Statistics[int64]
+	src.Update(want[:]...)
+
+	t.Run("Binary", func(t *testing.T) {
+		data, err := src.MarshalBinary()
+		assert.Ok(t, err, "encode the integer summary as binary")
+
+		var dst stats.Statistics[int64]
+		assert.Ok(t, dst.UnmarshalBinary(data), "decode the binary integer summary")
+		assert.Equal(t, want, [2]int64{dst.Minimum(), dst.Maximum()},
+			"a binary round trip must preserve both integer extrema without rounding them through float64")
+	})
+
+	t.Run("JSON", func(t *testing.T) {
+		data, err := json.Marshal(&src)
+		assert.Ok(t, err, "encode the integer summary as JSON")
+
+		var dst stats.Statistics[int64]
+		assert.Ok(t, json.Unmarshal(data, &dst), "decode the JSON integer summary")
+		assert.Equal(t, want, [2]int64{dst.Minimum(), dst.Maximum()},
+			"a JSON round trip must preserve the exact integer extrema, even beyond 2^53")
+	})
+
+	t.Run("SQL", func(t *testing.T) {
+		value, err := src.Value()
+		assert.Ok(t, err, "encode the integer summary as a SQL value")
+
+		var dst stats.Statistics[int64]
+		assert.Ok(t, dst.Scan(value), "scan the persisted SQL value into a summary")
+		assert.Equal(t, want, [2]int64{dst.Minimum(), dst.Maximum()},
+			"the SQL Value/Scan round trip must preserve both large integer extrema exactly")
 	})
 }
 
