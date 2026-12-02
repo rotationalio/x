@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"go.rtnl.ai/x/assert"
+	"go.rtnl.ai/x/stats/errors"
 	"go.rtnl.ai/x/stats/internal/numeric"
 )
 
@@ -76,10 +77,11 @@ func TestJSONFloat(t *testing.T) {
 // JSON numeric tokens, overflow, and reserved strings decode without losing their meaning.
 func TestParseJSONFloat(t *testing.T) {
 	cases := []struct {
-		name    string
-		input   string
-		want    float64
-		wantErr bool
+		name                 string
+		input                string
+		want                 float64
+		wantErr              bool
+		wantInvalidFloatType bool
 	}{
 		{name: "finite", input: `1.25`, want: 1.25},
 		{name: "NaN", input: `"NaN"`, want: math.NaN()},
@@ -88,7 +90,7 @@ func TestParseJSONFloat(t *testing.T) {
 		{name: "overflowing exponent", input: `1e400`, want: math.Inf(1)},
 		{name: "underflowing exponent", input: `1e-4000`, want: 0},
 		{name: "malformed quoted value", input: `"unterminated`, wantErr: true},
-		{name: "invalid string", input: `"not a float"`, wantErr: true},
+		{name: "invalid string", input: `"not a float"`, wantErr: true, wantInvalidFloatType: true},
 		{name: "non-number token", input: `true`, wantErr: true},
 	}
 
@@ -99,6 +101,11 @@ func TestParseJSONFloat(t *testing.T) {
 				t.Fatalf("ParseJSONFloat(%s) error = %v, wantErr %t", tc.input, err, tc.wantErr)
 			}
 			if err != nil {
+				if tc.wantInvalidFloatType {
+					var typed *errors.ErrInvalidFloatingPointValue
+					assert.ErrorAs(t, err, &typed, "ParseJSONFloat(%s)", tc.input)
+					assert.Equal(t, "not a float", typed.Value)
+				}
 				return
 			}
 			if math.IsNaN(tc.want) {
@@ -242,10 +249,12 @@ func TestLegacyExtremum(t *testing.T) {
 func TestIntegerOpsWidths(t *testing.T) {
 	maxInt := int(^uint(0) >> 1)
 	minInt := -maxInt - 1
+	minimumInt16, maximumInt16 := int16(-1<<15), int16(1<<15-1)
 	minimumInt32, maximumInt32 := int32(-1<<31), int32(1<<31-1)
 	maximumUint := ^uint(0)
 	maximumUint16 := ^uint16(0)
 	maximumUint32 := ^uint32(0)
+	minimumUint64, maximumUint64 := uint64(0), ^uint64(0)
 
 	cases := []struct {
 		name string
@@ -257,6 +266,12 @@ func TestIntegerOpsWidths(t *testing.T) {
 				checkIntegerOps(t, minInt, maxInt,
 					strconv.FormatInt(int64(minInt), 10),
 					strconv.FormatInt(int64(maxInt), 10))
+			},
+		},
+		{
+			name: "int16",
+			run: func(t *testing.T) {
+				checkIntegerOps(t, minimumInt16, maximumInt16, "-32768", "32767")
 			},
 		},
 		{
@@ -286,6 +301,13 @@ func TestIntegerOpsWidths(t *testing.T) {
 			run: func(t *testing.T) {
 				checkIntegerOps(t, uint32(0), maximumUint32,
 					"0", strconv.FormatUint(uint64(maximumUint32), 10))
+			},
+		},
+		{
+			name: "uint64",
+			run: func(t *testing.T) {
+				checkIntegerOps(t, minimumUint64, maximumUint64,
+					"0", strconv.FormatUint(maximumUint64, 10))
 			},
 		},
 	}

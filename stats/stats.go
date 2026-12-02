@@ -1,22 +1,14 @@
 /*
-Package stats implements an online computation of summary statistics.
+Package stats computes descriptive statistics incrementally as samples arrive,
+without retaining the samples themselves. [Statistics] tracks the sample count,
+total, sum of squares, and observed extrema, and exposes the mean, variance,
+standard deviation, and range.
 
-The primary idea of this package is that samples are coming in at real time,
-and online computations of the shape of the distribution: the mean, variance,
-and range need to be computed on-demand. Rather than keeping an array of
-values, online algorithms update the internal state of the descriptive
-statistics at runtime, saving memory.
-
-To track statistics in an online fashion, you need to keep track of the
-various aggregates that are used to compute the final descriptive statistics
-of the distribution. For simple statistics such as the minimum, maximum,
-standard deviation, and mean you need to track the number of samples, the sum
-of samples, and the sum of the squares of all samples (along with the minimum
-and maximum value seen).
-
-The primary entry point into this function is the Update method, where you
-can pass sample values and retrieve data back. All other methods are simply
-computations for values.
+The zero value of Statistics is ready to use. Finite aggregate arithmetic that
+produces an IEEE-754 overflow saturates at the corresponding float64 limit;
+[Statistics.Overflow] reports total and square-sum overflow independently.
+Statistics is not safe for concurrent use; protect it with a mutex when updates
+may happen concurrently.
 */
 package stats
 
@@ -25,11 +17,12 @@ import (
 	"database/sql/driver"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 
+	"go.rtnl.ai/x/stats/errors"
 	"go.rtnl.ai/x/stats/internal/numeric"
 )
 
@@ -40,29 +33,39 @@ type Number interface {
 		~float32 | ~float64
 }
 
-// Statistics keeps track of descriptive statistics in an online fashion at
-// runtime without saving each individual sample in an array. It does this by
-// updating the internal state of summary aggregates including the number of
-// samples seen, the sum of values, and the sum of the value squared. It also
-// tracks the minimum and maximum values seen.
-//
-// The primary entry point to the object is via the Update method, where one
-// or more samples can be passed.
-//
-// This implementation is not thread-safe, and should be protected by a mutex
-// if being used in a concurrent context (or use ConcurrentStatistics).
-//
-// The zero value is ready to use; its shared type-specific operations are
-// cached on the first range or serialization call.
+// Selects which aggregate overflow flags to inspect.
+type OverflowMask uint8
+
+const (
+	// Selects total overflow and occupies bit 0 in binary payloads.
+	OverflowTotal OverflowMask = 1 << iota
+	// Selects square-sum overflow and occupies bit 1 in binary payloads.
+	OverflowSquaresSum
+	// Combines total and square-sum overflow for callers checking variance.
+	OverflowVariance OverflowMask = OverflowTotal | OverflowSquaresSum
+	// Combines total and square-sum overflow for callers checking standard deviation.
+	OverflowStdDev OverflowMask = OverflowTotal | OverflowSquaresSum
+)
+
+// Accumulates descriptive aggregates without retaining individual samples.
+// The zero value is ready to use; type-specific operations are cached on the
+// first range or serialization call. Concurrent use requires external locking.
 type Statistics[T Number] struct {
-	samples  int64   // the number of samples seen
-	total    float64 // the sum of all samples
-	squares  float64 // the sum of the squares of all samples
-	maximum  T       // the maximum sample seen
-	minimum  T       // the minimum sample seen
-	overflow bool    // whether a finite total overflowed
+	samples  int64        // the number of samples seen
+	total    float64      // the sum of all samples
+	squares  float64      // the sum of the squares of all samples
+	maximum  T            // the maximum sample seen
+	minimum  T            // the minimum sample seen
+	overflow OverflowMask // sticky total and square-sum overflow flags
 
 	ops *numeric.Ops[T] // the numeric operations for T
+}
+
+// New creates a summary and adds the supplied initial samples.
+func New[T Number](samples ...T) *Statistics[T] {
+	summary := &Statistics[T]{ops: numeric.For[T]()}
+	summary.Update(samples...)
+	return summary
 }
 
 // Lazily attaches the shared immutable operations for T to the summary.
@@ -73,28 +76,20 @@ func (s *Statistics[T]) numericOps() *numeric.Ops[T] {
 	return s.ops
 }
 
-// Distinguishing finite operands lets overflow handling ignore existing
-// infinities and NaN.
-func isFinite(value float64) bool {
-	return !math.IsInf(value, 0) && !math.IsNaN(value)
-}
-
-// Finite additions that overflow saturate and set the caller's sticky flag.
-func overflowAdd(left, right float64, overflow *bool) float64 {
-	total := left + right
-	if math.IsInf(total, 0) && isFinite(left) && isFinite(right) {
-		*overflow = true
-		return math.Copysign(math.MaxFloat64, total)
-	}
-	return total
-}
-
 // Update the underlying statistical distribution with one or more samples.
 func (s *Statistics[T]) Update(samples ...T) {
 	for _, sample := range samples {
 		s.samples++
-		s.total = overflowAdd(s.total, float64(sample), &s.overflow)
-		s.squares += float64(sample) * float64(sample)
+		var totalOverflow, squareSumOverflow bool
+		s.total, totalOverflow = numeric.AddOverflow(s.total, float64(sample))
+		square, multiplicationOverflow := numeric.MultiplyOverflow(float64(sample), float64(sample))
+		s.squares, squareSumOverflow = numeric.AddOverflow(s.squares, square)
+		if totalOverflow {
+			s.overflow |= OverflowTotal
+		}
+		if multiplicationOverflow || squareSumOverflow {
+			s.overflow |= OverflowSquaresSum
+		}
 
 		// If this is our first sample, then this value is both our maximum and minimum
 		// value, otherwise perform comparisons.
@@ -121,16 +116,25 @@ func (s *Statistics[T]) N() int64 {
 	return s.samples
 }
 
-// The sum is returned as float64; integer totals may be approximate beyond its
-// exact precision.
+// Returns the accumulated sum, saturated at float64's finite limit when an
+// addition overflows. Integer totals may be approximate beyond exact precision.
 func (s *Statistics[T]) Total() float64 {
 	return s.total
 }
 
-// Finite values beyond float64's total range set this sticky flag, which merges
-// inherit.
-func (s *Statistics[T]) Overflow() bool {
-	return s.overflow
+// Reports whether any aggregate overflowed, or whether any selected mask is
+// set. With no masks, both [OverflowTotal] and [OverflowSquaresSum] are checked;
+// multiple masks are combined.
+func (s *Statistics[T]) Overflow(mask ...OverflowMask) bool {
+	if len(mask) == 0 {
+		return s.overflow != 0
+	}
+
+	var selected OverflowMask
+	for _, value := range mask {
+		selected |= value
+	}
+	return s.overflow&selected != 0
 }
 
 // Mean returns the average for all samples, computed as the sum of values
@@ -144,24 +148,26 @@ func (s *Statistics[T]) Mean() float64 {
 	return 0.0
 }
 
-// Variance computes the variability of samples and describes the distance of
-// the distribution from the mean. If one or none samples have been added to
-// the data set then this function returns 0.0 (two or more values are
-// required to compute variance).
+// Computes the sample variance, returning MaxFloat64 if total or square-sum
+// arithmetic overflowed. [OverflowVariance] combines both relevant masks for
+// [Statistics.Overflow]. Fewer than two samples yield zero variance otherwise.
 func (s *Statistics[T]) Variance() float64 {
-	n := float64(s.samples)
-	if s.samples > 1 {
-		num := (n*s.squares - s.total*s.total)
-		den := (n * (n - 1))
-		return num / den
+	if s.Overflow(OverflowTotal, OverflowSquaresSum) {
+		return math.MaxFloat64
 	}
-	return 0.0
+	if s.samples < 2 {
+		return 0
+	}
+
+	n := float64(s.samples)
+	numerator := n*s.squares - s.total*s.total
+	denominator := n * (n - 1)
+	return numerator / denominator
 }
 
-// StdDev returns the standard deviation of samples, the square root of the
-// variance. Two or more values are required to comput the standard deviation
-// if one or none samples have been added to the data then this function
-// returns 0.0.
+// Returns the square root of the sample variance. Either total or square-sum
+// overflow can affect this value; [OverflowStdDev] combines both relevant masks
+// for [Statistics.Overflow]. Fewer than two samples yield zero.
 func (s *Statistics[T]) StdDev() float64 {
 	if s.samples > 1 {
 		return math.Sqrt(s.Variance())
@@ -199,7 +205,7 @@ func (s *Statistics[T]) Append(o *Statistics[T]) {
 	if o.samples == 0 {
 		// Empty summaries have no numeric contribution, but may carry prior
 		// overflow state.
-		s.overflow = s.overflow || o.overflow
+		s.overflow |= o.overflow
 		return
 	}
 
@@ -215,15 +221,22 @@ func (s *Statistics[T]) Append(o *Statistics[T]) {
 		}
 	}
 
-	s.total = overflowAdd(s.total, o.total, &s.overflow)
-	s.overflow = s.overflow || o.overflow
+	var totalOverflow, squareSumOverflow bool
+	s.total, totalOverflow = numeric.AddOverflow(s.total, o.total)
+	s.squares, squareSumOverflow = numeric.AddOverflow(s.squares, o.squares)
+	s.overflow |= o.overflow
+	if totalOverflow {
+		s.overflow |= OverflowTotal
+	}
+	if squareSumOverflow {
+		s.overflow |= OverflowSquaresSum
+	}
 	s.samples += o.samples
-	s.squares += o.squares
 }
 
 // Returns True if the statistics object is zero-valued.
 func (s *Statistics[T]) IsZero() bool {
-	return s.samples == 0 && s.total == 0 && s.squares == 0 && s.maximum == 0 && s.minimum == 0 && !s.overflow
+	return s.samples == 0 && s.total == 0 && s.squares == 0 && s.maximum == 0 && s.minimum == 0 && s.overflow == 0
 }
 
 //===========================================================================
@@ -232,172 +245,169 @@ func (s *Statistics[T]) IsZero() bool {
 
 const jsonVersion = 1
 
-// Writes the statistics to a JSON payload, keeping integer extrema exact and
-// non-finite floats as strings.
-func (s *Statistics[T]) MarshalJSON() ([]byte, error) {
-	ops := s.numericOps()
-	data := map[string]any{
-		"samples":  json.Number(strconv.FormatInt(s.samples, 10)),
-		"total":    numeric.JSONFloat(s.total),
-		"squares":  numeric.JSONFloat(s.squares),
-		"maximum":  ops.JSONExtremum(s.maximum),
-		"minimum":  ops.JSONExtremum(s.minimum),
-		"mean":     numeric.JSONFloat(s.Mean()),
-		"stddev":   numeric.JSONFloat(s.StdDev()),
-		"variance": numeric.JSONFloat(s.Variance()),
-		"range":    numeric.JSONFloat(s.Range()),
-		"overflow": s.overflow,
-		"version":  jsonVersion,
-	}
-	return json.Marshal(data)
+// Holds JSON tokens without losing integer precision or non-finite float strings.
+type wireStatsJSON[T Number] struct {
+	Samples            json.RawMessage `json:"samples"`
+	Total              json.RawMessage `json:"total"`
+	Squares            json.RawMessage `json:"squares"`
+	Maximum            json.RawMessage `json:"maximum"`
+	Minimum            json.RawMessage `json:"minimum"`
+	Mean               json.RawMessage `json:"mean"`
+	StdDev             json.RawMessage `json:"stddev"`
+	Variance           json.RawMessage `json:"variance"`
+	Range              json.RawMessage `json:"range"`
+	OverflowTotal      bool            `json:"overflow_total"`
+	OverflowSquaresSum bool            `json:"overflow_squares_sum"`
+	Version            json.RawMessage `json:"version"`
 }
 
-// Reads a JSON payload and upgrades it to the current version.
-func (s *Statistics[T]) UnmarshalJSON(data []byte) error {
-	fields := map[string]json.RawMessage{}
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return err
-	}
-	versioned := false
-	// json.Number can accept quoted numbers; version and sample counts require numeric tokens.
-	if raw, ok := fields["version"]; ok {
-		versioned = true
-		if value := bytes.TrimSpace(raw); len(value) > 0 && value[0] == '"' {
-			return errors.New("stats: JSON version must be a number")
+// Converts the wire representation into stored aggregates and extrema.
+func (wire wireStatsJSON[T]) Statistics() (decoded *Statistics[T], err error) {
+	// Validate the optional version before converting any wire values.
+	if len(wire.Version) > 0 {
+		raw := bytes.TrimSpace(wire.Version)
+		if len(raw) > 0 && raw[0] == '"' {
+			return nil, errors.ErrJSONVersionMustBeNumber
 		}
 		var version json.Number
 		if err := json.Unmarshal(raw, &version); err != nil {
-			return fmt.Errorf("stats: invalid JSON version: %w", err)
+			return nil, errors.NewErrInvalidJSONVersion(err)
 		}
 		decodedVersion, err := version.Int64()
 		if err != nil {
-			return fmt.Errorf("stats: invalid JSON version: %w", err)
+			return nil, errors.NewErrInvalidJSONVersion(err)
 		}
 		if decodedVersion != jsonVersion {
-			return fmt.Errorf("stats: unsupported JSON version %d", decodedVersion)
+			return nil, errors.NewErrUnsupportedJSONVersion(decodedVersion)
 		}
 	}
 
-	// Legacy fields were numeric; only overflow and special float strings are non-numeric now.
-	for name, value := range fields {
-		if name == "overflow" {
+	// Check required fields and validate numeric tokens, allowing reserved
+	// strings only for float fields.
+	for _, field := range []struct {
+		name     string
+		value    json.RawMessage
+		typ      string
+		required bool
+	}{
+		{name: "samples", value: wire.Samples, typ: "integer", required: true},
+		{name: "total", value: wire.Total, typ: "float", required: true},
+		{name: "squares", value: wire.Squares, typ: "float", required: true},
+		{name: "maximum", value: wire.Maximum, typ: "float", required: true},
+		{name: "minimum", value: wire.Minimum, typ: "float", required: true},
+		{name: "mean", value: wire.Mean, typ: "float"},
+		{name: "stddev", value: wire.StdDev, typ: "float"},
+		{name: "variance", value: wire.Variance, typ: "float"},
+		{name: "range", value: wire.Range, typ: "float"},
+	} {
+		if len(field.value) == 0 {
+			if field.required {
+				return nil, errors.NewErrMissingJSONField(field.name)
+			}
 			continue
 		}
-		if isJSONSpecialFloat(value) && isJSONFloatField(name) {
+		if field.typ == "float" && numeric.IsJSONSpecialFloat(field.value) {
 			continue
 		}
-		var number json.Number
-		if err := json.Unmarshal(value, &number); err != nil {
-			return err
+		var n json.Number
+		if err := json.Unmarshal(field.value, &n); err != nil {
+			return nil, err
+		}
+		if field.typ == "integer" {
+			if raw := bytes.TrimSpace(wire.Samples); len(raw) > 0 && raw[0] == '"' {
+				return nil, errors.ErrSamplesMustBeJSONInteger
+			}
 		}
 	}
 
-	// Assign the ops and fields to the decoded summary.
-	ops := s.ops
-	if ops == nil {
-		ops = numeric.For[T]()
+	// Parse the stored aggregates and extrema.
+	decoded = &Statistics[T]{ops: numeric.For[T]()}
+	if decoded.samples, err = numeric.ParseJSONInteger(wire.Samples); err != nil {
+		return nil, err
 	}
-	decoded := Statistics[T]{ops: ops}
-
-	// Keep missing-field errors uniform without mutating the receiver during decoding.
-	read := func(name string) (json.RawMessage, error) {
-		value, ok := fields[name]
-		if !ok {
-			return nil, fmt.Errorf("missing %s field", name)
-		}
-		return value, nil
+	if decoded.total, err = numeric.ParseJSONFloat(wire.Total); err != nil {
+		return nil, err
 	}
-
-	// Keep the sample count an integer so fractional JSON cannot be accepted.
-	raw, err := read("samples")
-	if err != nil {
-		return err
+	if decoded.squares, err = numeric.ParseJSONFloat(wire.Squares); err != nil {
+		return nil, err
 	}
-	if value := bytes.TrimSpace(raw); len(value) > 0 && value[0] == '"' {
-		return errors.New("stats: samples must be a JSON integer")
+	if decoded.maximum, err = decoded.ops.ParseJSONExtremum(wire.Maximum); err != nil {
+		return nil, err
 	}
-	var samples json.Number
-	if err := json.Unmarshal(raw, &samples); err != nil {
-		return err
-	}
-	if decoded.samples, err = samples.Int64(); err != nil {
-		return err
+	if decoded.minimum, err = decoded.ops.ParseJSONExtremum(wire.Minimum); err != nil {
+		return nil, err
 	}
 
-	// The total is a float64 aggregate and may use a reserved non-finite string.
-	raw, err = read("total")
-	if err != nil {
-		return err
+	// Restore sticky overflow flags and clamp versionless infinite aggregates.
+	if wire.OverflowTotal {
+		decoded.overflow |= OverflowTotal
 	}
-	if decoded.total, err = numeric.ParseJSONFloat(raw); err != nil {
-		return err
+	if wire.OverflowSquaresSum {
+		decoded.overflow |= OverflowSquaresSum
 	}
-
-	// The square sum uses the same float representation as the total.
-	raw, err = read("squares")
-	if err != nil {
-		return err
-	}
-	if decoded.squares, err = numeric.ParseJSONFloat(raw); err != nil {
-		return err
-	}
-
-	// Decode extrema through T's operations to preserve integer precision.
-	raw, err = read("maximum")
-	if err != nil {
-		return err
-	}
-	if decoded.maximum, err = ops.ParseJSONExtremum(raw); err != nil {
-		return err
-	}
-
-	// Decode the minimum with the same type-specific precision as the maximum.
-	raw, err = read("minimum")
-	if err != nil {
-		return err
-	}
-	if decoded.minimum, err = ops.ParseJSONExtremum(raw); err != nil {
-		return err
-	}
-
-	// Legacy JSON omits overflow; its zero value correctly defaults to false.
-	if raw, ok := fields["overflow"]; ok {
-		if err := json.Unmarshal(raw, &decoded.overflow); err != nil {
-			return err
-		}
-	}
-	// Clamp legacy infinities and versioned totals explicitly marked overflow.
-	if math.IsInf(decoded.total, 0) && (!versioned || decoded.overflow) {
+	versioned := len(wire.Version) > 0
+	if math.IsInf(decoded.total, 0) && (!versioned || decoded.overflow&OverflowTotal != 0) {
 		decoded.total = math.Copysign(math.MaxFloat64, decoded.total)
-		decoded.overflow = true
+		decoded.overflow |= OverflowTotal
+	}
+	if math.IsInf(decoded.squares, 0) && (!versioned || decoded.overflow&OverflowSquaresSum != 0) {
+		decoded.squares = math.Copysign(math.MaxFloat64, decoded.squares)
+		decoded.overflow |= OverflowSquaresSum
+	}
+	return decoded, nil
+}
+
+// Writes the stored aggregates and their derived values as tagged JSON fields.
+func (s *Statistics[T]) MarshalJSON() ([]byte, error) {
+	wire := wireStatsJSON[T]{
+		Samples:            json.RawMessage(strconv.FormatInt(s.samples, 10)),
+		OverflowTotal:      s.Overflow(OverflowTotal),
+		OverflowSquaresSum: s.Overflow(OverflowSquaresSum),
+		Version:            json.RawMessage(strconv.Itoa(jsonVersion)),
+	}
+	fields := []struct {
+		destination *json.RawMessage
+		value       any
+	}{
+		{destination: &wire.Total, value: numeric.JSONFloat(s.total)},
+		{destination: &wire.Squares, value: numeric.JSONFloat(s.squares)},
+		{destination: &wire.Maximum, value: s.numericOps().JSONExtremum(s.maximum)},
+		{destination: &wire.Minimum, value: s.numericOps().JSONExtremum(s.minimum)},
+		{destination: &wire.Mean, value: numeric.JSONFloat(s.Mean())},
+		{destination: &wire.StdDev, value: numeric.JSONFloat(s.StdDev())},
+		{destination: &wire.Variance, value: numeric.JSONFloat(s.Variance())},
+		{destination: &wire.Range, value: numeric.JSONFloat(s.Range())},
+	}
+	for _, field := range fields {
+		value, err := json.Marshal(field.value)
+		if err != nil {
+			return nil, err
+		}
+		*field.destination = value
+	}
+	return json.Marshal(wire)
+}
+
+// Decodes current JSON and upgrades the supported versionless legacy form.
+func (s *Statistics[T]) UnmarshalJSON(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	var wire wireStatsJSON[T]
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	if err := decoder.Decode(new(any)); err != io.EOF {
+		if err == nil {
+			return errors.ErrUnexpectedTrailingJSONValue
+		}
+		return err
 	}
 
-	// Commit only after every field has decoded successfully.
-	*s = decoded
+	decoded, err := wire.Statistics()
+	if err != nil {
+		return err
+	}
+	*s = *decoded
 	return nil
-}
-
-// These reserved strings represent non-finite floating-point fields.
-func isJSONSpecialFloat(data json.RawMessage) bool {
-	value := bytes.TrimSpace(data)
-	if len(value) == 0 || value[0] != '"' {
-		return false
-	}
-	var special string
-	if err := json.Unmarshal(value, &special); err != nil {
-		return false
-	}
-	return special == "NaN" || special == "Infinity" || special == "-Infinity"
-}
-
-// Special JSON strings are accepted only for fields that hold floating-point values.
-func isJSONFloatField(name string) bool {
-	switch name {
-	case "total", "squares", "maximum", "minimum", "mean", "stddev", "variance", "range":
-		return true
-	default:
-		return false
-	}
 }
 
 //===========================================================================
@@ -405,10 +415,12 @@ func isJSONFloatField(name string) bool {
 //===========================================================================
 
 const (
-	legacyBinarySize        = 40 // legacy binary payload size (versions at or before v1.26.0)
-	binaryVersion      byte = 1  // current binary version
-	binaryFlagOverflow byte = 1  // flag indicating overflow (used in binary v1)
-	binaryV1Size            = 42 // size of binary v1 payload
+	legacyBinarySize                  = 40 // legacy binary payload size (versions at or before v1.26.0)
+	binaryVersion                byte = 1  // current binary version
+	binaryFlagOverflowTotal      byte = 1 << 0
+	binaryFlagOverflowSquaresSum byte = 1 << 1
+	binaryFlagMask                    = binaryFlagOverflowTotal | binaryFlagOverflowSquaresSum
+	binaryV1Size                      = 42 // size of binary v1 payload
 )
 
 // Writes the statistics to a binary payload.
@@ -416,9 +428,7 @@ func (s *Statistics[T]) MarshalBinary() ([]byte, error) {
 	ops := s.numericOps()
 	buf := make([]byte, binaryV1Size)
 	buf[0] = binaryVersion
-	if s.overflow {
-		buf[1] = binaryFlagOverflow
-	}
+	buf[1] = byte(s.overflow)
 	binary.LittleEndian.PutUint64(buf[2:10], uint64(s.samples))
 	binary.LittleEndian.PutUint64(buf[10:18], math.Float64bits(s.total))
 	binary.LittleEndian.PutUint64(buf[18:26], math.Float64bits(s.squares))
@@ -443,23 +453,27 @@ func (s *Statistics[T]) UnmarshalBinary(data []byte) error {
 		decoded.minimum = ops.LegacyExtremum(math.Float64frombits(binary.LittleEndian.Uint64(data[32:40])))
 		if math.IsInf(decoded.total, 0) {
 			decoded.total = math.Copysign(math.MaxFloat64, decoded.total)
-			decoded.overflow = true
+			decoded.overflow |= OverflowTotal
+		}
+		if math.IsInf(decoded.squares, 0) {
+			decoded.squares = math.Copysign(math.MaxFloat64, decoded.squares)
+			decoded.overflow |= OverflowSquaresSum
 		}
 	case binaryV1Size:
 		if data[0] != binaryVersion {
-			return fmt.Errorf("stats: unsupported binary version %d", data[0])
+			return errors.NewErrUnsupportedBinaryVersion(data[0])
 		}
-		if data[1]&^binaryFlagOverflow != 0 {
-			return fmt.Errorf("stats: unsupported binary flags %d", data[1])
+		if data[1]&^binaryFlagMask != 0 {
+			return errors.NewErrUnsupportedBinaryFlags(data[1])
 		}
-		decoded.overflow = data[1]&binaryFlagOverflow != 0
+		decoded.overflow = OverflowMask(data[1])
 		decoded.samples = int64(binary.LittleEndian.Uint64(data[2:10]))
 		decoded.total = math.Float64frombits(binary.LittleEndian.Uint64(data[10:18]))
 		decoded.squares = math.Float64frombits(binary.LittleEndian.Uint64(data[18:26]))
 		decoded.maximum = ops.DecodeExtremum(binary.LittleEndian.Uint64(data[26:34]))
 		decoded.minimum = ops.DecodeExtremum(binary.LittleEndian.Uint64(data[34:42]))
 	default:
-		return errors.New("stats: binary data buffer is the wrong size")
+		return errors.ErrBinaryDataWrongSize
 	}
 
 	*s = decoded
@@ -478,7 +492,7 @@ func (s *Statistics[T]) Scan(src any) error {
 	case []byte:
 		return s.UnmarshalBinary(val)
 	default:
-		return errors.New("stats: source value must be a byte slice")
+		return errors.ErrSourceValueMustBeByteSlice
 	}
 }
 

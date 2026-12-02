@@ -1,18 +1,21 @@
-// Package numeric provides cached, type-specific operations for stats summaries.
-// It classifies each supported concrete numeric type once and shares its immutable
-// operation table across summaries of that type.
+// Package numeric provides the arithmetic, range, conversion, and serialization
+// tools used by stats. [For] builds and caches immutable type-specific [Ops]
+// tables for range calculation, exact extremum conversion, and legacy decoding.
+// [AddOverflow] and [MultiplyOverflow] provide saturating float64 arithmetic
+// with IEEE-754 overflow reporting; the JSON helpers preserve numeric tokens and
+// encode non-finite float values as reserved strings.
 package numeric
 
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"reflect"
 	"strconv"
-	"strings"
 	"sync"
+
+	"go.rtnl.ai/x/stats/errors"
 )
 
 // The numeric type set accepted by stats.Statistics.
@@ -98,6 +101,28 @@ func JSONFloat(value float64) any {
 	}
 }
 
+// Parses a JSON integer value.
+func ParseJSONInteger(data json.RawMessage) (int64, error) {
+	var value json.Number
+	if err := json.Unmarshal(data, &value); err != nil {
+		return 0, err
+	}
+	return value.Int64()
+}
+
+// IsJSONSpecialFloat reports whether data is a reserved non-finite float string.
+func IsJSONSpecialFloat(data json.RawMessage) bool {
+	value := bytes.TrimSpace(data)
+	if len(value) == 0 || value[0] != '"' {
+		return false
+	}
+	var special string
+	if err := json.Unmarshal(value, &special); err != nil {
+		return false
+	}
+	return special == "NaN" || special == "Infinity" || special == "-Infinity"
+}
+
 // JSON numbers and the package's reserved non-finite strings decode to float64.
 func ParseJSONFloat(data json.RawMessage) (float64, error) {
 	value := bytes.TrimSpace(data)
@@ -114,7 +139,7 @@ func ParseJSONFloat(data json.RawMessage) (float64, error) {
 		case "-Infinity":
 			return math.Inf(-1), nil
 		default:
-			return 0, fmt.Errorf("stats: invalid floating-point value %q", special)
+			return 0, errors.NewErrInvalidFloatingPointValue(special)
 		}
 	}
 
@@ -185,133 +210,4 @@ func buildOps[T Number](typeOfT reflect.Type) *Ops[T] {
 		panic(fmt.Sprintf("numeric: unsupported numeric type %s", typeOfT))
 	}
 	return ops
-}
-
-// Signed integer extrema retain exact tokens and clamp legacy out-of-range values.
-func parseSignedJSON[T Number](data json.RawMessage, bits int, minimum, maximum int64) (T, error) {
-	var zero T
-	value := bytes.TrimSpace(data)
-	if len(value) > 0 && value[0] == '"' {
-		parsed, err := ParseJSONFloat(value)
-		if err != nil {
-			return zero, err
-		}
-		return clampSigned[T](parsed, minimum, maximum), nil
-	}
-
-	var number json.Number
-	if err := json.Unmarshal(value, &number); err != nil {
-		return zero, err
-	}
-	text := number.String()
-	if strings.ContainsAny(text, ".eE") {
-		parsed, err := number.Float64()
-		if errors.Is(err, strconv.ErrRange) && math.IsInf(parsed, 0) {
-			return clampSigned[T](parsed, minimum, maximum), nil
-		}
-		if err != nil {
-			return zero, err
-		}
-		return clampSigned[T](parsed, minimum, maximum), nil
-	}
-
-	parsed, err := strconv.ParseInt(text, 10, bits)
-	if errors.Is(err, strconv.ErrRange) {
-		if strings.HasPrefix(text, "-") {
-			return T(minimum), nil
-		}
-		return T(maximum), nil
-	}
-	if err != nil {
-		return zero, err
-	}
-	return T(parsed), nil
-}
-
-// Unsigned integer extrema retain exact tokens and clamp legacy out-of-range values.
-func parseUnsignedJSON[T Number](data json.RawMessage, bits int, maximum uint64) (T, error) {
-	var zero T
-	value := bytes.TrimSpace(data)
-	if len(value) > 0 && value[0] == '"' {
-		parsed, err := ParseJSONFloat(value)
-		if err != nil {
-			return zero, err
-		}
-		return clampUnsigned[T](parsed, maximum), nil
-	}
-
-	var number json.Number
-	if err := json.Unmarshal(value, &number); err != nil {
-		return zero, err
-	}
-	text := number.String()
-	if strings.ContainsAny(text, ".eE") {
-		parsed, err := number.Float64()
-		if errors.Is(err, strconv.ErrRange) && math.IsInf(parsed, 0) {
-			return clampUnsigned[T](parsed, maximum), nil
-		}
-		if err != nil {
-			return zero, err
-		}
-		return clampUnsigned[T](parsed, maximum), nil
-	}
-	if strings.HasPrefix(text, "-") {
-		return T(0), nil
-	}
-
-	parsed, err := strconv.ParseUint(text, 10, bits)
-	if errors.Is(err, strconv.ErrRange) {
-		return T(maximum), nil
-	}
-	if err != nil {
-		return zero, err
-	}
-	return T(parsed), nil
-}
-
-// Floating-point legacy values are mapped into T's signed integer range.
-func clampSigned[T Number](value float64, minimum, maximum int64) T {
-	if math.IsNaN(value) {
-		return T(0)
-	}
-	if value <= float64(minimum) {
-		return T(minimum)
-	}
-	if value >= float64(maximum) {
-		return T(maximum)
-	}
-	return T(int64(value))
-}
-
-// Floating-point legacy values are mapped into T's unsigned integer range.
-func clampUnsigned[T Number](value float64, maximum uint64) T {
-	if math.IsNaN(value) || value <= 0 {
-		return T(0)
-	}
-	if value >= float64(maximum) {
-		return T(maximum)
-	}
-	return T(uint64(value))
-}
-
-// Inclusive signed integer limits for the given width.
-func signedBounds(bits int) (minimum, maximum int64) {
-	maximum = int64(^uint64(0) >> 1)
-	if bits < 64 {
-		maximum = (int64(1) << (bits - 1)) - 1
-	}
-	return -maximum - 1, maximum
-}
-
-// The largest unsigned integer representable at the given width.
-func unsignedMaximum(bits int) uint64 {
-	if bits == 64 {
-		return ^uint64(0)
-	}
-	return (uint64(1) << bits) - 1
-}
-
-// Finite operands exclude existing infinities and NaN.
-func isFinite(value float64) bool {
-	return !math.IsInf(value, 0) && !math.IsNaN(value)
 }

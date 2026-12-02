@@ -52,35 +52,44 @@ func ExampleStatistics() {
 	samples := testFloats
 
 	// Example usage with float64 samples starts here.
-	stats := new(stats.Statistics[float64])
-	for _, sample := range samples {
-		stats.Update(sample)
-	}
+	summary := stats.New[float64](samples...)
 
-	data, _ := json.MarshalIndent(stats, "", "  ")
+	data, _ := json.MarshalIndent(summary, "", "  ")
 	fmt.Println(string(data))
 	// Output:
 	// {
-	//   "maximum": 4.671499986908815,
-	//   "mean": -0.0004712672972730699,
-	//   "minimum": -4.962035104188279,
-	//   "overflow": false,
-	//   "range": 9.633535091097094,
 	//   "samples": 1000000,
-	//   "squares": 999823.5614339677,
-	//   "stddev": 0.9999121657252907,
 	//   "total": -471.2672972730699,
+	//   "squares": 999823.5614339677,
+	//   "maximum": 4.671499986908815,
+	//   "minimum": -4.962035104188279,
+	//   "mean": -0.0004712672972730699,
+	//   "stddev": 0.9999121657252907,
 	//   "variance": 0.9998243391654413,
+	//   "range": 9.633535091097094,
+	//   "overflow_total": false,
+	//   "overflow_squares_sum": false,
 	//   "version": 1
 	// }
+}
+
+func TestNew(t *testing.T) {
+	empty := stats.New[float64]()
+	assert.True(t, empty.IsZero())
+
+	got := stats.New[int16](-32768, 1, 32767)
+	assert.Equal(t, int64(3), got.N())
+	assert.Equal(t, int16(-32768), got.Minimum())
+	assert.Equal(t, int16(32767), got.Maximum())
+	assert.Equal(t, float64(0), got.Total())
+	assert.Equal(t, float64(65535), got.Range())
 }
 
 func TestStatistics(t *testing.T) {
 	loadTestData()
 
 	t.Run("float64", func(t *testing.T) {
-		stats := new(stats.Statistics[float64])
-		stats.Update(testFloats...)
+		stats := stats.New[float64](testFloats...)
 
 		assert.Equal(t, int64(1000000), stats.N())
 		assert.InDelta(t, -471.2672972730699, stats.Total(), delta)
@@ -90,11 +99,11 @@ func TestStatistics(t *testing.T) {
 		assert.InDelta(t, 4.671499986908815, stats.Maximum(), delta)
 		assert.InDelta(t, -4.962035104188279, stats.Minimum(), delta)
 		assert.InDelta(t, 9.633535091097094, float64(stats.Range()), delta)
+		checkNumericSummaryRoundTrip(t, stats, int64(len(testFloats)), -4.962035104188279, 4.671499986908815, -471.2672972730699, 9.633535091097094, delta)
 	})
 
 	t.Run("int64", func(t *testing.T) {
-		stats := new(stats.Statistics[int64])
-		stats.Update(testInts...)
+		stats := stats.New[int64](testInts...)
 
 		assert.Equal(t, int64(1000000), stats.N())
 		assert.InDelta(t, 1519201574, stats.Total(), delta)
@@ -104,11 +113,11 @@ func TestStatistics(t *testing.T) {
 		assert.InDelta(t, 2719, stats.Maximum(), delta)
 		assert.InDelta(t, 320, stats.Minimum(), delta)
 		assert.InDelta(t, 2399, float64(stats.Range()), delta)
+		checkNumericSummaryRoundTrip(t, stats, int64(len(testInts)), int64(320), int64(2719), 1519201574, 2399, delta)
 	})
 
 	t.Run("time.Duration", func(t *testing.T) {
-		stats := new(stats.Statistics[time.Duration])
-		stats.Update(testDurations...)
+		stats := stats.New[time.Duration](testDurations...)
 
 		t.Log(strconv.FormatInt(int64(stats.Range()), 10))
 
@@ -120,7 +129,55 @@ func TestStatistics(t *testing.T) {
 		assert.InDelta(t, time.Duration(1683000000), stats.Maximum(), 1e-3)
 		assert.InDelta(t, time.Duration(686000000), stats.Minimum(), 1e-3)
 		assert.InDelta(t, time.Duration(997000000), float64(stats.Range()), 1e-3)
+		checkNumericSummaryRoundTrip(t, stats, int64(len(testDurations)), time.Duration(686000000), time.Duration(1683000000), float64(time.Duration(1199451546000000)), float64(time.Duration(997000000)), 1e-3)
 	})
+
+	t.Run("float32", func(t *testing.T) {
+		values := []float32{-1.5, 0.25, 2.5}
+		checkNumericSummaryRoundTrip(t, stats.New(values...), int64(len(values)), -1.5, 2.5, 1.25, 4, delta)
+	})
+
+	t.Run("uint64", func(t *testing.T) {
+		values := []uint64{2, 1 << 32, 9}
+		checkNumericSummaryRoundTrip(t, stats.New(values...), int64(len(values)), 2, 1<<32, 4294967307, 4294967294, delta)
+	})
+
+	t.Run("uint16", func(t *testing.T) {
+		values := []uint16{0, 32768, 65535}
+		checkNumericSummaryRoundTrip(t, stats.New(values...), int64(len(values)), 0, 65535, 98303, 65535, delta)
+	})
+
+	t.Run("int16", func(t *testing.T) {
+		values := []int16{-32768, 1, 32767}
+		checkNumericSummaryRoundTrip(t, stats.New(values...), int64(len(values)), -32768, 32767, 0, 65535, delta)
+	})
+}
+
+// A concrete numeric type retains its summary behavior through serialization.
+func checkNumericSummaryRoundTrip[T stats.Number](t *testing.T, original *stats.Statistics[T], samples int64, minimum, maximum T, wantTotal, wantRange, delta float64) {
+	t.Helper()
+
+	verify := func(got *stats.Statistics[T]) {
+		assert.Equal(t, samples, got.N())
+		assert.Equal(t, minimum, got.Minimum())
+		assert.Equal(t, maximum, got.Maximum())
+		assert.InDelta(t, wantTotal, got.Total(), delta)
+		assert.InDelta(t, wantRange, got.Range(), delta)
+		assert.False(t, got.Overflow())
+	}
+	verify(original)
+
+	binaryData, err := original.MarshalBinary()
+	assert.Ok(t, err)
+	fromBinary := stats.New[T]()
+	assert.Ok(t, fromBinary.UnmarshalBinary(binaryData))
+	verify(fromBinary)
+
+	jsonData, err := json.Marshal(original)
+	assert.Ok(t, err)
+	fromJSON := stats.New[T]()
+	assert.Ok(t, json.Unmarshal(jsonData, fromJSON))
+	verify(fromJSON)
 }
 
 func TestNoOverflow(t *testing.T) {
@@ -253,16 +310,123 @@ func TestOverflow(t *testing.T) {
 		assert.False(t, rounded.Overflow(), "ordinary float64 rounding is not overflow")
 	})
 
+	t.Run("OverflowAccessorsAndMasks", func(t *testing.T) {
+		var squareOnly stats.Statistics[float64]
+		squareOnly.Update(math.MaxFloat64)
+
+		assert.Equal(t, math.MaxFloat64, squareOnly.Total())
+		assert.Equal(t, math.MaxFloat64, squareOnly.Variance(), "overflowed inputs saturate variance")
+		assert.False(t, squareOnly.Overflow(stats.OverflowTotal))
+		assert.True(t, squareOnly.Overflow(stats.OverflowSquaresSum))
+		assert.True(t, squareOnly.Overflow(stats.OverflowVariance))
+		assert.True(t, squareOnly.Overflow(stats.OverflowStdDev))
+		assert.True(t, squareOnly.Overflow(stats.OverflowTotal, stats.OverflowSquaresSum))
+		assert.True(t, squareOnly.Overflow(), "no mask checks either overflow flag")
+
+		squareBinary, err := squareOnly.MarshalBinary()
+		assert.Ok(t, err)
+		var squareFromBinary stats.Statistics[float64]
+		assert.Ok(t, squareFromBinary.UnmarshalBinary(squareBinary))
+		assert.False(t, squareFromBinary.Overflow(stats.OverflowTotal))
+		assert.True(t, squareFromBinary.Overflow(stats.OverflowSquaresSum))
+
+		squareJSON, err := json.Marshal(&squareOnly)
+		assert.Ok(t, err)
+		assert.Contains(t, string(squareJSON), `"overflow_total":false`)
+		assert.Contains(t, string(squareJSON), `"overflow_squares_sum":true`)
+		assert.NotContains(t, string(squareJSON), `"overflow":`)
+		var squareFromJSON stats.Statistics[float64]
+		assert.Ok(t, json.Unmarshal(squareJSON, &squareFromJSON))
+		assert.False(t, squareFromJSON.Overflow(stats.OverflowTotal))
+		assert.True(t, squareFromJSON.Overflow(stats.OverflowSquaresSum))
+
+		// A synthetic aggregate isolates total overflow from square-sum overflow.
+		var empty stats.Statistics[float64]
+		data, err := empty.MarshalBinary()
+		assert.Ok(t, err)
+		binary.LittleEndian.PutUint64(data[2:10], 1)
+		binary.LittleEndian.PutUint64(data[10:18], math.Float64bits(math.MaxFloat64))
+		var totalOnly, appendage stats.Statistics[float64]
+		assert.Ok(t, totalOnly.UnmarshalBinary(data))
+		assert.Ok(t, appendage.UnmarshalBinary(data))
+		totalOnly.Append(&appendage)
+
+		assert.Equal(t, math.MaxFloat64, totalOnly.Total())
+		assert.Equal(t, math.MaxFloat64, totalOnly.Variance())
+		assert.True(t, totalOnly.Overflow(stats.OverflowTotal))
+		assert.False(t, totalOnly.Overflow(stats.OverflowSquaresSum))
+		assert.True(t, totalOnly.Overflow(stats.OverflowVariance))
+		assert.True(t, totalOnly.Overflow(stats.OverflowStdDev))
+		assert.True(t, totalOnly.Overflow(stats.OverflowTotal, stats.OverflowVariance))
+		assert.True(t, totalOnly.Overflow())
+
+		totalBinary, err := totalOnly.MarshalBinary()
+		assert.Ok(t, err)
+		var fromBinary stats.Statistics[float64]
+		assert.Ok(t, fromBinary.UnmarshalBinary(totalBinary))
+		assert.True(t, fromBinary.Overflow(stats.OverflowTotal))
+		assert.False(t, fromBinary.Overflow(stats.OverflowSquaresSum))
+
+		totalJSON, err := json.Marshal(&totalOnly)
+		assert.Ok(t, err)
+		assert.Contains(t, string(totalJSON), `"overflow_total":true`)
+		assert.Contains(t, string(totalJSON), `"overflow_squares_sum":false`)
+		assert.NotContains(t, string(totalJSON), `"overflow":`)
+		var fromJSON stats.Statistics[float64]
+		assert.Ok(t, json.Unmarshal(totalJSON, &fromJSON))
+		assert.True(t, fromJSON.Overflow(stats.OverflowTotal))
+		assert.False(t, fromJSON.Overflow(stats.OverflowSquaresSum))
+	})
+
+	t.Run("SquareMultiplication", func(t *testing.T) {
+		var got stats.Statistics[float64]
+		got.Update(math.MaxFloat64)
+
+		assert.Equal(t, math.MaxFloat64, got.Total(), "one sample must not overflow the total")
+		assert.Equal(t, math.MaxFloat64, got.Variance())
+		assert.False(t, got.Overflow(stats.OverflowTotal))
+		assert.True(t, got.Overflow(stats.OverflowSquaresSum), "a finite sample whose square overflows must set the square flag")
+		assertSquares(t, &got, math.MaxFloat64)
+	})
+
+	t.Run("SquareSum", func(t *testing.T) {
+		// Each square is finite, but their sum exceeds float64's range.
+		sample := math.Sqrt(math.MaxFloat64 * 0.75)
+		var got stats.Statistics[float64]
+		got.Update(sample, sample)
+
+		assert.Equal(t, sample*2, got.Total(), "the sample total remains finite")
+		assert.True(t, got.Overflow(), "adding finite squares beyond float64's range must set the flag")
+		assertSquares(t, &got, math.MaxFloat64)
+	})
+
+	t.Run("AppendSquareSum", func(t *testing.T) {
+		// Each summary has a finite square sum; merging them overflows that sum.
+		sample := math.Sqrt(math.MaxFloat64 * 0.75)
+		var left, right stats.Statistics[float64]
+		left.Update(sample)
+		right.Update(sample)
+		assert.False(t, left.Overflow())
+		assert.False(t, right.Overflow())
+
+		left.Append(&right)
+
+		assert.Equal(t, sample*2, left.Total())
+		assert.True(t, left.Overflow(), "an overflowing square-sum merge must set the flag")
+		assertSquares(t, &left, math.MaxFloat64)
+		assert.False(t, right.Overflow(), "merging must not mutate the source summary")
+	})
+
 	t.Run("Append", func(t *testing.T) {
-		// Separately accumulated totals must detect merge overflow and inherit source state.
+		// Separately accumulated totals saturate on merge and inherit source state.
 		var left, right stats.Statistics[float64]
 		left.Update(math.MaxFloat64)
-		assert.False(t, left.Overflow(), "overflow should be false before merge")
+		assert.True(t, left.Overflow(), "the finite sample's square already overflows")
 		right.Update(math.MaxFloat64)
-		assert.False(t, right.Overflow(), "overflow should be false before merge")
+		assert.True(t, right.Overflow(), "the finite sample's square already overflows")
 		left.Append(&right)
 		assert.Equal(t, math.MaxFloat64, left.Total())
-		assert.True(t, left.Overflow(), "an overflowing merge must saturate and set the flag")
+		assert.True(t, left.Overflow(), "an overflowing merge must preserve the flag")
 
 		var source, destination stats.Statistics[float64]
 		source.Update(math.MaxFloat64, math.MaxFloat64)
@@ -278,44 +442,37 @@ func TestOverflow(t *testing.T) {
 	})
 
 	t.Run("Persistence", func(t *testing.T) {
-		// MaxFloat64 samples make the square sum infinite while total overflow remains sticky.
-		var source stats.Statistics[float64]
-		source.Update(math.MaxFloat64, math.MaxFloat64)
+		// Finite MaxFloat64 samples saturate their square sum and set sticky overflow.
+		var got stats.Statistics[float64]
+		got.Update(math.MaxFloat64, math.MaxFloat64)
 
-		// All storage paths must preserve the saturated total and its flag.
+		// All storage paths must preserve the saturated aggregates and overflow flag.
 		verify := func(t *testing.T, got *stats.Statistics[float64]) {
 			t.Helper()
 			assert.Equal(t, math.MaxFloat64, got.Total())
-			assert.True(t, got.Overflow())
+			assert.True(t, got.Overflow(stats.OverflowTotal))
+			assert.True(t, got.Overflow(stats.OverflowSquaresSum))
+			assert.Equal(t, math.MaxFloat64, got.Variance())
+			assertSquares(t, got, math.MaxFloat64)
 		}
 
-		binaryData, err := source.MarshalBinary()
+		binaryData, err := got.MarshalBinary()
 		assert.Ok(t, err)
 		var fromBinary stats.Statistics[float64]
 		assert.Ok(t, fromBinary.UnmarshalBinary(binaryData))
 		verify(t, &fromBinary)
-		binaryJSON, err := json.Marshal(&fromBinary)
-		assert.Ok(t, err)
-		assert.Contains(t, string(binaryJSON), `"squares":"Infinity"`)
 
-		jsonData, err := json.Marshal(&source)
+		jsonData, err := json.Marshal(&got)
 		assert.Ok(t, err)
-		assert.Contains(t, string(jsonData), `"squares":"Infinity"`)
 		var fromJSON stats.Statistics[float64]
 		assert.Ok(t, json.Unmarshal(jsonData, &fromJSON))
 		verify(t, &fromJSON)
-		jsonRoundTrip, err := json.Marshal(&fromJSON)
-		assert.Ok(t, err)
-		assert.Contains(t, string(jsonRoundTrip), `"squares":"Infinity"`)
 
-		sqlValue, err := source.Value()
+		sqlValue, err := got.Value()
 		assert.Ok(t, err)
 		var fromSQL stats.Statistics[float64]
 		assert.Ok(t, fromSQL.Scan(sqlValue))
 		verify(t, &fromSQL)
-		sqlJSON, err := json.Marshal(&fromSQL)
-		assert.Ok(t, err)
-		assert.Contains(t, string(sqlJSON), `"squares":"Infinity"`)
 	})
 }
 
@@ -359,7 +516,7 @@ func TestRange(t *testing.T) {
 		spread := new(big.Float).SetPrec(128).Sub(maximum, minimum)
 		assert.Equal(t, 1, spread.Cmp(maximum), "big.Float confirms the exact spread exceeds float64")
 		assert.Equal(t, math.MaxFloat64, s.Range())
-		assert.False(t, s.Overflow())
+		assert.True(t, s.Overflow(), "the finite samples overflow their square sum")
 	})
 }
 
@@ -457,7 +614,9 @@ func TestLegacySerialization(t *testing.T) {
 
 		upgraded, err := json.Marshal(&got)
 		assert.Ok(t, err)
-		assert.Contains(t, string(upgraded), `"overflow":false`)
+		assert.Contains(t, string(upgraded), `"overflow_total":false`)
+		assert.Contains(t, string(upgraded), `"overflow_squares_sum":false`)
+		assert.NotContains(t, string(upgraded), `"overflow":`)
 		assert.Contains(t, string(upgraded), `"version":1`)
 	})
 
@@ -508,7 +667,15 @@ func TestLegacySerialization(t *testing.T) {
 		var fromJSON stats.Statistics[int64]
 		assert.Ok(t, json.Unmarshal(legacyJSON, &fromJSON))
 		assert.Equal(t, math.MaxFloat64, fromJSON.Total())
-		assert.True(t, fromJSON.Overflow())
+		assert.True(t, fromJSON.Overflow(stats.OverflowTotal))
+		assert.False(t, fromJSON.Overflow(stats.OverflowSquaresSum))
+
+		legacySquares := append([]byte(nil), legacyBinary...)
+		binary.LittleEndian.PutUint64(legacySquares[16:24], math.Float64bits(math.Inf(1)))
+		var fromBinarySquares stats.Statistics[int64]
+		assert.Ok(t, fromBinarySquares.UnmarshalBinary(legacySquares))
+		assert.False(t, fromBinarySquares.Overflow(stats.OverflowTotal))
+		assert.True(t, fromBinarySquares.Overflow(stats.OverflowSquaresSum))
 	})
 }
 
@@ -739,7 +906,7 @@ func TestBadJSON(t *testing.T) {
 		{
 			in:       `{"foo":"NaN"}`,
 			obj:      new(stats.Statistics[float64]),
-			expected: `json: cannot unmarshal string "NaN" into Go value of type json.Number: invalid syntax`,
+			expected: `missing samples field`,
 		},
 		{
 			in:       `{"total": 9.813435956500003, "squares": 103.123456789, "maximum": 15.45832771, "minimum": 5.51224787}`,
@@ -830,7 +997,9 @@ func TestUnmarshalJSONFailure(t *testing.T) {
 		{name: "string total", input: `{"samples":1,"total":"1","squares":1,"maximum":1,"minimum":1}`},
 		{name: "string squares", input: `{"samples":1,"total":1,"squares":"1","maximum":1,"minimum":1}`},
 		{name: "string maximum", input: `{"samples":1,"total":1,"squares":1,"maximum":"1","minimum":1}`},
-		{name: "wrong overflow type", input: `{"version":1,"samples":1,"total":1,"squares":1,"maximum":1,"minimum":1,"overflow":"false"}`},
+
+		{name: "wrong total overflow type", input: `{"version":1,"samples":1,"total":1,"squares":1,"maximum":1,"minimum":1,"overflow_total":"false"}`},
+		{name: "wrong square-sum overflow type", input: `{"version":1,"samples":1,"total":1,"squares":1,"maximum":1,"minimum":1,"overflow_squares_sum":"false"}`},
 		{name: "string minimum", input: `{"samples":1,"total":1,"squares":1,"maximum":1,"minimum":"1"}`},
 		{name: "invalid final extremum", input: `{"samples":1,"total":1,"squares":1,"maximum":1,"minimum":null}`},
 	}
@@ -859,9 +1028,9 @@ func TestUnmarshalBinaryFailure(t *testing.T) {
 	wrongVersion[0] = 2
 	unknownFlags := make([]byte, 42)
 	unknownFlags[0] = 1
-	unknownFlags[1] = 2
+	unknownFlags[1] = 4
 	unknownFlagsWithOverflow := append([]byte(nil), unknownFlags...)
-	unknownFlagsWithOverflow[1] = 3
+	unknownFlagsWithOverflow[1] = 5
 
 	cases := []struct {
 		name string
@@ -909,7 +1078,8 @@ func TestUnmarshalBinaryV1Fixture(t *testing.T) {
 	assert.Equal(t, float64(5.5), got.Total())
 	assert.Equal(t, int64(1<<53+1), got.Maximum())
 	assert.Equal(t, int64(-(1<<53 + 1)), got.Minimum())
-	assert.True(t, got.Overflow())
+	assert.True(t, got.Overflow(stats.OverflowTotal))
+	assert.False(t, got.Overflow(stats.OverflowSquaresSum))
 
 	encoded, err := got.MarshalBinary()
 	assert.Ok(t, err)
@@ -1001,16 +1171,19 @@ func TestNonFiniteSerialization(t *testing.T) {
 		})
 	}
 
-	// A flagged versioned JSON total is normalized; versionless infinite totals are legacy overflow.
+	// A flagged versioned JSON total is normalized; versionless infinite totals are normalized as overflow.
 	var flagged stats.Statistics[float64]
-	assert.Ok(t, json.Unmarshal([]byte(`{"version":1,"samples":1,"total":"Infinity","squares":0,"maximum":0,"minimum":0,"overflow":true}`), &flagged))
+	assert.Ok(t, json.Unmarshal([]byte(`{"version":1,"samples":1,"total":"Infinity","squares":0,"maximum":0,"minimum":0,"overflow_total":true,"overflow_squares_sum":false}`), &flagged))
 	assert.Equal(t, math.MaxFloat64, flagged.Total())
-	assert.True(t, flagged.Overflow())
+	assert.True(t, flagged.Overflow(stats.OverflowTotal))
+	assert.False(t, flagged.Overflow(stats.OverflowSquaresSum))
 
 	var legacy stats.Statistics[float64]
 	assert.Ok(t, json.Unmarshal([]byte(`{"samples":1,"total":"-Infinity","squares":0,"maximum":0,"minimum":0}`), &legacy))
 	assert.Equal(t, -math.MaxFloat64, legacy.Total())
-	assert.True(t, legacy.Overflow())
+	assert.True(t, legacy.Overflow(stats.OverflowTotal))
+	assert.False(t, legacy.Overflow(stats.OverflowSquaresSum))
+
 }
 
 // Appending an empty overflowed source transfers only its sticky overflow state.
@@ -1055,6 +1228,19 @@ func TestIsZeroAfterOpsInitialization(t *testing.T) {
 	_, err = json.Marshal(&zero)
 	assert.Ok(t, err)
 	assert.True(t, zero.IsZero())
+}
+
+// The JSON aggregate exposes the square sum without adding a public accessor.
+func assertSquares(t *testing.T, summary *stats.Statistics[float64], want float64) {
+	t.Helper()
+	data, err := json.Marshal(summary)
+	assert.Ok(t, err)
+
+	var decoded struct {
+		Squares float64 `json:"squares"`
+	}
+	assert.Ok(t, json.Unmarshal(data, &decoded))
+	assert.Equal(t, want, decoded.Squares)
 }
 
 // NaN compares unequal to itself; infinities require exact sign matching.
