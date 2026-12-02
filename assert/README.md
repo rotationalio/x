@@ -37,5 +37,9 @@ func TestMyFunc(t *testing.T) {
     assert.PanicsWithValue(t, "boom", func() {
         panic("boom")
     }, "panic value should be 'boom'")
+
+    // Test that an error matches a specific error type
+    err := MyErrorFunc()
+    assert.ErrorAs(t, err, &MyError, "error should be of type MyError")
 }
 ```

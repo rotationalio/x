@@ -176,6 +176,13 @@ func ErrorIs(tb testing.TB, err, target error, msgAndArgs ...any) {
 	Assert(tb, errors.Is(err, target), msg)
 }
 
+// ErrorAs fails the test if err cannot be assigned to target through its error chain.
+func ErrorAs(tb testing.TB, err error, target any, msgAndArgs ...any) {
+	tb.Helper()
+	msg := makeMessage("expected error to match target type", msgAndArgs...)
+	Assert(tb, errors.As(err, target), msg)
+}
+
 // EqualError fails the test if the error message does not match the expected message.
 func EqualError(tb testing.TB, err error, expected string, msgAndArgs ...any) {
 	tb.Helper()
