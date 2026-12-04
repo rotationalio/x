@@ -49,7 +49,13 @@ var operationsCache sync.Map
 // their own table, and concurrent first calls classify each concrete type only once.
 func For[T Number]() *Ops[T] {
 	typeOfT := reflect.TypeFor[T]()
-	entryValue, _ := operationsCache.LoadOrStore(typeOfT, &cacheEntry{})
+
+	// Look up first so a cached type does not allocate a discarded entry.
+	entryValue, ok := operationsCache.Load(typeOfT)
+	if !ok {
+		entryValue, _ = operationsCache.LoadOrStore(typeOfT, &cacheEntry{})
+	}
+
 	entry := entryValue.(*cacheEntry)
 	entry.once.Do(func() {
 		entry.ops = buildOps[T](typeOfT)

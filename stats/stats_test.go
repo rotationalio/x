@@ -1319,6 +1319,97 @@ func BenchmarkStatistics_Sequential(b *testing.B) {
 	})
 }
 
+// Decoding into a reused value must not allocate. The value is reset to its
+// zero state each run so UnmarshalBinary looks up the shared numeric
+// operations, as it does for every freshly declared summary.
+func TestStatistics_UnmarshalBinaryZeroAllocs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		test func(*testing.T)
+	}{
+		// Cover all underlying numeric types accepted by [stats.Number].
+		{name: "int", test: checkUnmarshalBinaryAllocs[int]},
+		{name: "int8", test: checkUnmarshalBinaryAllocs[int8]},
+		{name: "int16", test: checkUnmarshalBinaryAllocs[int16]},
+		{name: "int32", test: checkUnmarshalBinaryAllocs[int32]},
+		{name: "int64", test: checkUnmarshalBinaryAllocs[int64]},
+		{name: "uint", test: checkUnmarshalBinaryAllocs[uint]},
+		{name: "uint8", test: checkUnmarshalBinaryAllocs[uint8]},
+		{name: "byte", test: checkUnmarshalBinaryAllocs[byte]},
+		{name: "uint16", test: checkUnmarshalBinaryAllocs[uint16]},
+		{name: "uint32", test: checkUnmarshalBinaryAllocs[uint32]},
+		{name: "uint64", test: checkUnmarshalBinaryAllocs[uint64]},
+		{name: "float32", test: checkUnmarshalBinaryAllocs[float32]},
+		{name: "float64", test: checkUnmarshalBinaryAllocs[float64]},
+		// [time.Duration] has the same underlying type as int64.
+		{name: "time.Duration", test: checkUnmarshalBinaryAllocs[time.Duration]},
+	} {
+		t.Run(tc.name, tc.test)
+	}
+}
+
+// Checks that [stats.Statistics.UnmarshalBinary] does not allocate for a given
+// numeric type after warming the type's operations cache.
+func checkUnmarshalBinaryAllocs[T stats.Number](t *testing.T) {
+	t.Helper()
+
+	// Warm cache
+	source := new(stats.Statistics[T])
+	source.Update(T(1), T(2), T(3))
+	data, err := source.MarshalBinary()
+	assert.Ok(t, err)
+	assert.Equal(t, 42, len(data))
+
+	// Decode into a new value must not allocate.
+	decoded := new(stats.Statistics[T])
+	var decodeErr error
+	allocs := testing.AllocsPerRun(1000, func() {
+		*decoded = stats.Statistics[T]{}
+		if err := decoded.UnmarshalBinary(data); err != nil {
+			decodeErr = err
+		}
+	})
+	assert.Ok(t, decodeErr)
+	assert.Equal(t, float64(0), allocs)
+}
+
+// Checks that [stats.Statistics.Update] does not allocate for bulk load of
+// numeric values. Allocation does not depend on how many samples Update
+// receives, so a short prefix of the test data keeps the test fast under
+// coverage and the race detector.
+func TestStatistics_BulkLoadZeroAllocs(t *testing.T) {
+	loadTestData()
+
+	const (
+		samples = 1000
+		runs    = 100
+	)
+
+	t.Run("float64", func(t *testing.T) {
+		allocs := testing.AllocsPerRun(runs, func() {
+			stats := new(stats.Statistics[float64])
+			stats.Update(testFloats[:samples]...)
+		})
+		assert.Equal(t, float64(0), allocs)
+	})
+
+	t.Run("int64", func(t *testing.T) {
+		allocs := testing.AllocsPerRun(runs, func() {
+			stats := new(stats.Statistics[int64])
+			stats.Update(testInts[:samples]...)
+		})
+		assert.Equal(t, float64(0), allocs)
+	})
+
+	t.Run("time.Duration", func(t *testing.T) {
+		allocs := testing.AllocsPerRun(runs, func() {
+			stats := new(stats.Statistics[time.Duration])
+			stats.Update(testDurations[:samples]...)
+		})
+		assert.Equal(t, float64(0), allocs)
+	})
+}
+
 func BenchmarkStatistics_BulkLoad(b *testing.B) {
 	loadTestData()
 
