@@ -1375,7 +1375,7 @@ func checkUnmarshalBinaryAllocs[T stats.Number](t *testing.T) {
 
 // Checks that [stats.Statistics.Update] does not allocate for bulk load of
 // numeric values.
-func TestZeroAllocsBulkLoad(t *testing.T) {
+func TestStatistics_BulkLoadZeroAllocs(t *testing.T) {
 	loadTestData()
 
 	t.Run("float64", func(t *testing.T) {
