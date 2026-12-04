@@ -1374,30 +1374,37 @@ func checkUnmarshalBinaryAllocs[T stats.Number](t *testing.T) {
 }
 
 // Checks that [stats.Statistics.Update] does not allocate for bulk load of
-// numeric values.
+// numeric values. Allocation does not depend on how many samples Update
+// receives, so a short prefix of the test data keeps the test fast under
+// coverage and the race detector.
 func TestStatistics_BulkLoadZeroAllocs(t *testing.T) {
 	loadTestData()
 
+	const (
+		samples = 1000
+		runs    = 100
+	)
+
 	t.Run("float64", func(t *testing.T) {
-		allocs := testing.AllocsPerRun(1000, func() {
+		allocs := testing.AllocsPerRun(runs, func() {
 			stats := new(stats.Statistics[float64])
-			stats.Update(testFloats...)
+			stats.Update(testFloats[:samples]...)
 		})
 		assert.Equal(t, float64(0), allocs)
 	})
 
 	t.Run("int64", func(t *testing.T) {
-		allocs := testing.AllocsPerRun(1000, func() {
+		allocs := testing.AllocsPerRun(runs, func() {
 			stats := new(stats.Statistics[int64])
-			stats.Update(testInts...)
+			stats.Update(testInts[:samples]...)
 		})
 		assert.Equal(t, float64(0), allocs)
 	})
 
 	t.Run("time.Duration", func(t *testing.T) {
-		allocs := testing.AllocsPerRun(1000, func() {
+		allocs := testing.AllocsPerRun(runs, func() {
 			stats := new(stats.Statistics[time.Duration])
-			stats.Update(testDurations...)
+			stats.Update(testDurations[:samples]...)
 		})
 		assert.Equal(t, float64(0), allocs)
 	})
