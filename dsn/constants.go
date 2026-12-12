@@ -5,6 +5,8 @@ import "strings"
 // Common provider and driver names for ease of checking.
 const (
 	Honu        = "honu"
+	HonuDB      = "honudb"
+	Otter       = "otter"
 	OtterDB     = "otterdb"
 	Postgres    = "postgres"
 	Postgresql  = "postgresql"
@@ -30,6 +32,8 @@ const (
 // Maps alternate provider names to a canonical provider name, for IsProvider.
 var providerAliases = map[string]string{
 	Postgresql: Postgres,
+	HonuDB:     Honu,
+	OtterDB:    Otter,
 }
 
 // Returns the lowercase canonical name of the provider, resolving any alias.
