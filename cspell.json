@@ -42,6 +42,7 @@
     "godoc",
     "gofmt",
     "govulncheck",
+    "honu",
     "IVMS",
     "keyid",
     "openvasp",
@@ -65,6 +66,7 @@
     "probez",
     "readyz",
     "syncset",
+    "tlsmode",
     "treeset"
   ]
 }

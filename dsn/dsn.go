@@ -2,14 +2,14 @@ package dsn
 
 import (
 	"errors"
-	"fmt"
+	"net"
 	"net/url"
 	"strconv"
 	"strings"
 )
 
 var (
-	ErrCannotParseDSN      = errors.New("could not parse dsn: missing provider or path")
+	ErrCannotParseDSN      = errors.New("could not parse dsn: missing provider, host, or path")
 	ErrCannotParseProvider = errors.New("could not parse dsn: incorrect provider")
 	ErrCannotParsePort     = errors.New("could not parse dsn: invalid port number")
 )
@@ -22,7 +22,11 @@ var (
 //
 // This DSN provides connection to both server and embedded datbases. An embedded
 // database DSN needs to specify relative vs absolute paths. Ensure an extra / is
-// included for absolute paths to disambiguate the path and host portion.
+// included for absolute paths to disambiguate the path and host portion. A server
+// database DSN may omit the path (e.g. provider://host:port) if the host identifies
+// the database; in that case the Path is empty. A DSN must have a provider and at
+// least one of a hostname or a path; a port or user info alone is not a host. Any
+// URL fragment (#...) is ignored.
 type DSN struct {
 	Provider string    // The provider indicates the database being connected to.
 	Driver   string    // An additional component of the provider, separated by a + - it indicates what driver to use.
@@ -45,7 +49,7 @@ func Parse(dsn string) (_ *DSN, err error) {
 		return nil, ErrCannotParseDSN
 	}
 
-	if uri.Scheme == "" || uri.Path == "" {
+	if uri.Scheme == "" || (uri.Hostname() == "" && uri.Path == "") {
 		return nil, ErrCannotParseDSN
 	}
 
@@ -183,9 +187,13 @@ func (d *DSN) scheme() string {
 	}
 }
 
+// Returns the host and port for the URL authority, wrapping IPv6 hosts in brackets.
 func (d *DSN) hostport() string {
 	if d.Port != 0 {
-		return fmt.Sprintf("%s:%d", d.Host, d.Port)
+		return net.JoinHostPort(d.Host, strconv.FormatUint(uint64(d.Port), 10))
+	}
+	if strings.Contains(d.Host, ":") {
+		return "[" + d.Host + "]"
 	}
 	return d.Host
 }
