@@ -55,6 +55,26 @@ func TestParse(t *testing.T) {
 				"mongodb+srv://root:password@cluster0.ab1cd.mongodb.net/myDatabase?retryWrites=true&w=majority",
 				&dsn.DSN{Provider: "mongodb", Driver: "srv", User: &dsn.UserInfo{Username: "root", Password: "password"}, Host: "cluster0.ab1cd.mongodb.net", Path: "myDatabase", Options: dsn.Options{"retryWrites": "true", "w": "majority"}},
 			},
+			{
+				"honu://localhost",
+				&dsn.DSN{Provider: "honu", Host: "localhost"},
+			},
+			{
+				"honu://localhost:3264",
+				&dsn.DSN{Provider: "honu", Host: "localhost", Port: 3264},
+			},
+			{
+				"honu://localhost:3264?tlsmode=verify",
+				&dsn.DSN{Provider: "honu", Host: "localhost", Port: 3264, Options: dsn.Options{"tlsmode": "verify"}},
+			},
+			{
+				"honu+grpc://janedoe:mypassword@localhost:3264",
+				&dsn.DSN{Provider: "honu", Driver: "grpc", User: &dsn.UserInfo{Username: "janedoe", Password: "mypassword"}, Host: "localhost", Port: 3264},
+			},
+			{
+				"honu://localhost:3264/",
+				&dsn.DSN{Provider: "honu", Host: "localhost", Port: 3264},
+			},
 		}
 
 		for i, tc := range testCases {
@@ -72,6 +92,9 @@ func TestParse(t *testing.T) {
 		}{
 			{"", dsn.ErrCannotParseDSN},
 			{"sqlite3://", dsn.ErrCannotParseDSN},
+			{"sqlite3://?mode=ro", dsn.ErrCannotParseDSN},
+			{"//localhost:3264", dsn.ErrCannotParseDSN},
+			{"//localhost:3264/mydb", dsn.ErrCannotParseDSN},
 			{"postgresql://jdoe:<mypassword>@localhost:foo/mydb", dsn.ErrCannotParseDSN},
 			{"postgresql://localhost:foo/mydb", dsn.ErrCannotParseDSN},
 			{"mysql+odbc+sand://jdoe:mypassword@localhost:3306/mydb", dsn.ErrCannotParseProvider},

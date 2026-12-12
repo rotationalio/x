@@ -9,7 +9,7 @@ import (
 )
 
 var (
-	ErrCannotParseDSN      = errors.New("could not parse dsn: missing provider or path")
+	ErrCannotParseDSN      = errors.New("could not parse dsn: missing provider, host, or path")
 	ErrCannotParseProvider = errors.New("could not parse dsn: incorrect provider")
 	ErrCannotParsePort     = errors.New("could not parse dsn: invalid port number")
 )
@@ -22,7 +22,10 @@ var (
 //
 // This DSN provides connection to both server and embedded datbases. An embedded
 // database DSN needs to specify relative vs absolute paths. Ensure an extra / is
-// included for absolute paths to disambiguate the path and host portion.
+// included for absolute paths to disambiguate the path and host portion. A server
+// database DSN may omit the path (e.g. provider://host:port) if the host identifies
+// the database; in that case the Path is empty. A DSN must have a provider and at
+// least one of a host or a path.
 type DSN struct {
 	Provider string    // The provider indicates the database being connected to.
 	Driver   string    // An additional component of the provider, separated by a + - it indicates what driver to use.
@@ -45,7 +48,7 @@ func Parse(dsn string) (_ *DSN, err error) {
 		return nil, ErrCannotParseDSN
 	}
 
-	if uri.Scheme == "" || uri.Path == "" {
+	if uri.Scheme == "" || (uri.Host == "" && uri.Path == "") {
 		return nil, ErrCannotParseDSN
 	}
 
