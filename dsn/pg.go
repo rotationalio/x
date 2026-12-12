@@ -32,7 +32,7 @@ type PostgresOptions struct {
 func PGConnectionOptions(uri *DSN, defaults map[string]string) (connStr string, opts *PostgresOptions, err error) {
 	// Make a copy of the database URL to avoid modifying the original.
 	dsn := uri.Clone()
-	updateOptions(defaults, dsn.Options)
+	dsn.Options = updateOptions(dsn.Options, defaults)
 
 	opts = &PostgresOptions{
 		MaxIdleConns:    DefaultMaxIdleConns,
@@ -41,40 +41,38 @@ func PGConnectionOptions(uri *DSN, defaults map[string]string) (connStr string, 
 		ConnMaxIdleTime: DefaultConnMaxIdleTime,
 	}
 
-	if maxIdleConns, err := dsn.Options.Int64(MaxIdleConns); err == nil {
-		opts.MaxIdleConns = int(maxIdleConns)
-		delete(dsn.Options, MaxIdleConns)
+	// Option keys are case-insensitive, so Delete removes the key in whatever case it
+	// was given; otherwise it would be passed on to the server in the connection string.
+	if maxIdleConns, err := dsn.Options.Int(MaxIdleConns); err == nil {
+		opts.MaxIdleConns = maxIdleConns
+		dsn.Options.Delete(MaxIdleConns)
 	}
 
-	if maxOpenConns, err := dsn.Options.Int64(MaxOpenConns); err == nil {
-		opts.MaxOpenConns = int(maxOpenConns)
-		delete(dsn.Options, MaxOpenConns)
+	if maxOpenConns, err := dsn.Options.Int(MaxOpenConns); err == nil {
+		opts.MaxOpenConns = maxOpenConns
+		dsn.Options.Delete(MaxOpenConns)
 	}
 
 	if connMaxLifetime, err := dsn.Options.Duration(ConnMaxLifetime); err == nil {
 		opts.ConnMaxLifetime = connMaxLifetime
-		delete(dsn.Options, ConnMaxLifetime)
+		dsn.Options.Delete(ConnMaxLifetime)
 	}
 
 	if connMaxIdleTime, err := dsn.Options.Duration(ConnMaxIdleTime); err == nil {
 		opts.ConnMaxIdleTime = connMaxIdleTime
-		delete(dsn.Options, ConnMaxIdleTime)
+		dsn.Options.Delete(ConnMaxIdleTime)
 	}
 
 	return dsn.String(), opts, nil
 }
 
-// Updates the options map with the default values if the keys are not already set.
-func updateOptions(defaults, options map[string]string) map[string]string {
-	if options == nil {
-		options = make(map[string]string, len(defaults))
-	}
-
+// Returns the options with each default added whose key is not already set, ignoring
+// case. The options are modified in place, and allocated if nil and there are defaults.
+func updateOptions(options Options, defaults map[string]string) Options {
 	for key, val := range defaults {
-		if _, ok := options[key]; !ok {
-			options[key] = val
+		if _, ok := options.Get(key); !ok {
+			options.Set(key, val)
 		}
 	}
-
 	return options
 }

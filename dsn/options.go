@@ -1,6 +1,7 @@
 package dsn
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -9,125 +10,133 @@ import (
 
 const ReadOnly = "readonly"
 
-// Additional options for establishing a database connection.
-// Option keys are case-insensitive.
+// Additional options for establishing a database connection. Option keys are
+// case-insensitive: Get, Set, Delete, and the typed getters match keys regardless of
+// case. The typed getters return ErrOptionNotFound if the option is not set and
+// ErrInvalidOption, joined with the parse error, if its value cannot be parsed.
 type Options map[string]string
 
 // Returns true iff the readonly option is set and is true.
 func (o Options) ReadOnly() bool {
-	v, ok := o.Get(ReadOnly)
-	if !ok {
-		return false
-	}
-
-	if ro, err := strconv.ParseBool(v); err == nil {
-		return ro
-	}
-	return false
+	ro, err := o.Bool(ReadOnly)
+	return err == nil && ro
 }
 
-func (o Options) Set(key string, value any) {
-	switch v := value.(type) {
-	case string:
-		o[key] = v
-	case bool:
-		o[key] = strconv.FormatBool(v)
-	case int:
-		o[key] = strconv.Itoa(v)
-	case int64:
-		o[key] = strconv.FormatInt(v, 10)
-	case float64:
-		o[key] = strconv.FormatFloat(v, 'f', -1, 64)
-	case time.Duration:
-		o[key] = v.String()
-	case fmt.Stringer:
-		o[key] = v.String()
-	default:
-		o[key] = fmt.Sprintf("%v", v)
+// Set sets the option to the value, formatted as a string, replacing any option whose
+// key differs only in case. Set allocates the map if it is nil.
+func (o *Options) Set(key string, value any) {
+	if *o == nil {
+		*o = make(Options)
 	}
+	o.Delete(key)
+	(*o)[key] = formatOption(value)
 }
 
-// Attempt to get the value of an option key using several forms of the key.
-// First the exact key is tried, then the key in lowercase and uppercase.
+// Get returns the value of the option with the given key, ignoring case. If several
+// keys differ only in case, an exact match is preferred.
 func (o Options) Get(key string) (v string, ok bool) {
-	// Try original value.
 	if v, ok = o[key]; ok {
 		return v, ok
 	}
 
-	// Try lowercase value.
-	if v, ok = o[strings.ToLower(key)]; ok {
-		return v, ok
+	for k, v := range o {
+		if strings.EqualFold(k, key) {
+			return v, true
+		}
 	}
-
-	// Try uppercase value.
-	if v, ok = o[strings.ToUpper(key)]; ok {
-		return v, ok
-	}
-
 	return "", false
 }
 
-func (o Options) Bool(key string) (v bool, err error) {
-	var (
-		s  string
-		ok bool
-	)
+// Delete removes every option whose key matches the given key, ignoring case.
+func (o Options) Delete(key string) {
+	for k := range o {
+		if strings.EqualFold(k, key) {
+			delete(o, k)
+		}
+	}
+}
 
-	if s, ok = o.Get(key); !ok {
-		return false, fmt.Errorf("option %q not found", key)
+// Bool returns the option parsed with strconv.ParseBool.
+func (o Options) Bool(key string) (bool, error) {
+	return parseOption(o, key, strconv.ParseBool)
+}
+
+// Int returns the option parsed as a base 10 int.
+func (o Options) Int(key string) (int, error) {
+	return parseOption(o, key, strconv.Atoi)
+}
+
+// Uint returns the option parsed as a base 10 uint.
+func (o Options) Uint(key string) (uint, error) {
+	return parseOption(o, key, func(s string) (uint, error) {
+		v, err := strconv.ParseUint(s, 10, strconv.IntSize)
+		return uint(v), err
+	})
+}
+
+// Int64 returns the option parsed as a base 10 int64.
+func (o Options) Int64(key string) (int64, error) {
+	return parseOption(o, key, func(s string) (int64, error) {
+		return strconv.ParseInt(s, 10, 64)
+	})
+}
+
+// Float64 returns the option parsed as a float64.
+func (o Options) Float64(key string) (float64, error) {
+	return parseOption(o, key, func(s string) (float64, error) {
+		return strconv.ParseFloat(s, 64)
+	})
+}
+
+// Duration returns the option parsed with time.ParseDuration.
+func (o Options) Duration(key string) (time.Duration, error) {
+	return parseOption(o, key, time.ParseDuration)
+}
+
+// Returns true if both options have the same keys, ignoring case, and the same values.
+func (o Options) equal(other Options) bool {
+	if len(o) != len(other) {
+		return false
 	}
 
-	if v, err = strconv.ParseBool(s); err != nil {
-		return false, fmt.Errorf("could not parse %q as bool: %w", key, err)
+	for key, val := range o {
+		if v, ok := other.Get(key); !ok || v != val {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOption[T any](o Options, key string, parse func(string) (T, error)) (v T, err error) {
+	s, ok := o.Get(key)
+	if !ok {
+		return v, ErrOptionNotFound
+	}
+
+	if v, err = parse(s); err != nil {
+		var zero T
+		return zero, errors.Join(ErrInvalidOption, err)
 	}
 	return v, nil
 }
 
-func (o Options) Int64(key string) (v int64, err error) {
-	var (
-		s  string
-		ok bool
-	)
-
-	if s, ok = o.Get(key); !ok {
-		return 0, fmt.Errorf("option %q not found", key)
+func formatOption(value any) string {
+	switch v := value.(type) {
+	case string:
+		return v
+	case bool:
+		return strconv.FormatBool(v)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case time.Duration:
+		return v.String()
+	case fmt.Stringer:
+		return v.String()
+	default:
+		return fmt.Sprintf("%v", v)
 	}
-
-	if v, err = strconv.ParseInt(s, 10, 64); err != nil {
-		return 0, fmt.Errorf("could not parse %q as int64: %w", key, err)
-	}
-	return v, nil
-}
-
-func (o Options) Float64(key string) (v float64, err error) {
-	var (
-		s  string
-		ok bool
-	)
-
-	if s, ok = o.Get(key); !ok {
-		return 0, fmt.Errorf("option %q not found", key)
-	}
-
-	if v, err = strconv.ParseFloat(s, 64); err != nil {
-		return 0, fmt.Errorf("could not parse %q as float64: %w", key, err)
-	}
-	return v, nil
-}
-
-func (o Options) Duration(key string) (v time.Duration, err error) {
-	var (
-		s  string
-		ok bool
-	)
-
-	if s, ok = o.Get(key); !ok {
-		return 0, fmt.Errorf("option %q not found", key)
-	}
-
-	if v, err = time.ParseDuration(s); err != nil {
-		return 0, fmt.Errorf("could not parse %q as duration: %w", key, err)
-	}
-	return v, nil
 }
