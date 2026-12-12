@@ -75,6 +75,28 @@ func TestParse(t *testing.T) {
 				"honu://localhost:3264/",
 				&dsn.DSN{Provider: "honu", Host: "localhost", Port: 3264},
 			},
+			{
+				"honu://janedoe@localhost:3264",
+				&dsn.DSN{Provider: "honu", User: &dsn.UserInfo{Username: "janedoe"}, Host: "localhost", Port: 3264},
+			},
+			{
+				"honu://[::1]:3264",
+				&dsn.DSN{Provider: "honu", Host: "::1", Port: 3264},
+			},
+			{
+				"honu://[::1]",
+				&dsn.DSN{Provider: "honu", Host: "::1"},
+			},
+			{
+				// The fragment is ignored.
+				"honu://localhost:3264?tlsmode=verify#primary",
+				&dsn.DSN{Provider: "honu", Host: "localhost", Port: 3264, Options: dsn.Options{"tlsmode": "verify"}},
+			},
+			{
+				// The fragment is ignored.
+				"postgresql://localhost:5432/mydb#primary",
+				&dsn.DSN{Provider: "postgresql", Host: "localhost", Port: 5432, Path: "mydb"},
+			},
 		}
 
 		for i, tc := range testCases {
@@ -95,6 +117,9 @@ func TestParse(t *testing.T) {
 			{"sqlite3://?mode=ro", dsn.ErrCannotParseDSN},
 			{"//localhost:3264", dsn.ErrCannotParseDSN},
 			{"//localhost:3264/mydb", dsn.ErrCannotParseDSN},
+			{"honu://:3264", dsn.ErrCannotParseDSN},
+			{"honu://janedoe@:3264", dsn.ErrCannotParseDSN},
+			{"honu://janedoe:mypassword@", dsn.ErrCannotParseDSN},
 			{"postgresql://jdoe:<mypassword>@localhost:foo/mydb", dsn.ErrCannotParseDSN},
 			{"postgresql://localhost:foo/mydb", dsn.ErrCannotParseDSN},
 			{"mysql+odbc+sand://jdoe:mypassword@localhost:3306/mydb", dsn.ErrCannotParseProvider},
@@ -165,12 +190,74 @@ func TestString(t *testing.T) {
 			"/mydb",
 			&dsn.DSN{Path: "mydb"},
 		},
+		{
+			"honu://localhost:3264",
+			&dsn.DSN{Provider: "honu", Host: "localhost", Port: 3264},
+		},
+		{
+			"honu://janedoe@localhost:3264?tlsmode=verify",
+			&dsn.DSN{Provider: "honu", User: &dsn.UserInfo{Username: "janedoe"}, Host: "localhost", Port: 3264, Options: dsn.Options{"tlsmode": "verify"}},
+		},
+		{
+			"honu://[::1]:3264",
+			&dsn.DSN{Provider: "honu", Host: "::1", Port: 3264},
+		},
+		{
+			"honu://[::1]",
+			&dsn.DSN{Provider: "honu", Host: "::1"},
+		},
+		{
+			"postgresql://[2001:db8::1]:5432/mydb",
+			&dsn.DSN{Provider: "postgresql", Host: "2001:db8::1", Port: 5432, Path: "mydb"},
+		},
 	}
 
 	for i, tc := range testCases {
 		actual := tc.uri.String()
 		assert.Equal(t, tc.expected, actual, "test case %d failed", i)
 	}
+}
+
+func TestRoundTrip(t *testing.T) {
+	// Each DSN should come back out of Parse and String unchanged.
+	testCases := []string{
+		"honu://localhost",
+		"honu://localhost:3264",
+		"honu://localhost:3264?tlsmode=verify",
+		"honu+grpc://janedoe:mypassword@localhost:3264",
+		"honu://janedoe@localhost:3264",
+		"honu://[::1]",
+		"honu://[::1]:3264",
+		"honu://[fe80::1%25en0]:3264",
+		"postgresql://janedoe:mypassword@[2001:db8::1]:5432/mydb?schema=sample",
+		"postgresql://janedoe:mypassword@localhost:5432/mydb?schema=sample",
+		"sqlite3:///path/to/test.db",
+		"sqlite3:////absolute/path/test.db",
+	}
+
+	for i, uri := range testCases {
+		parsed, err := dsn.Parse(uri)
+		assert.Ok(t, err, "test case %d failed", i)
+		assert.Equal(t, uri, parsed.String(), "test case %d failed", i)
+	}
+
+	t.Run("Normalized", func(t *testing.T) {
+		// These DSNs parse, but String returns a normalized form.
+		testCases := []struct {
+			uri      string
+			expected string
+		}{
+			{"honu://localhost:3264/", "honu://localhost:3264"},
+			{"honu://localhost:3264#primary", "honu://localhost:3264"},
+			{"honu://localhost:3264?tlsmode=verify#primary", "honu://localhost:3264?tlsmode=verify"},
+		}
+
+		for i, tc := range testCases {
+			parsed, err := dsn.Parse(tc.uri)
+			assert.Ok(t, err, "test case %d failed", i)
+			assert.Equal(t, tc.expected, parsed.String(), "test case %d failed", i)
+		}
+	})
 }
 
 func TestClone(t *testing.T) {
