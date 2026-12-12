@@ -27,7 +27,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: 1.27.x
+          go-version-file: ${{ env.GOPATH }}/src/go.rtnl.ai/x/go.mod
           cache-dependency-path: ${{ env.GOPATH }}/src/go.rtnl.ai/x/go.mod
 
       - name: Install Staticcheck
@@ -39,10 +39,6 @@ jobs:
   test:
     name: Go Test
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: true
-      matrix:
-        go-version: [1.27.x]
     env:
       GOPATH: ${{ github.workspace }}/go
       GOBIN: ${{ github.workspace }}/go/bin
@@ -58,7 +54,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: ${{ matrix.go-version }}
+          go-version-file: ${{ env.GOPATH }}/src/go.rtnl.ai/x/go.mod
           cache-dependency-path: ${{ env.GOPATH }}/src/go.rtnl.ai/x/go.mod
 
       - name: Install Dependencies

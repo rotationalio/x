@@ -12,7 +12,7 @@
 - Tidy modules: `go mod tidy`
 - Vulnerability scan: `go run golang.org/x/vuln/cmd/govulncheck@latest ./...`
 - Lint workflows: `actionlint .github/workflows/*.yaml`
-- CI is defined in `.github/workflows` (`tests.yaml` runs lint, tests, and build; `container.yaml` builds the Docker image).
+- CI is defined in `.github/workflows/test.yaml`, which runs the Go lint (staticcheck) and Go test jobs.
 
 # Go Conventions
 - Dependency free code, only rely on the standard library.
