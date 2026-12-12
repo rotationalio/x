@@ -1,17 +1,21 @@
 package dsn
 
 import (
+	"encoding"
 	"errors"
+	"fmt"
+	"maps"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 var (
-	ErrCannotParseDSN      = errors.New("could not parse dsn: missing provider, host, or path")
-	ErrCannotParseProvider = errors.New("could not parse dsn: incorrect provider")
-	ErrCannotParsePort     = errors.New("could not parse dsn: invalid port number")
+	_ fmt.Stringer             = (*DSN)(nil)
+	_ encoding.TextMarshaler   = (*DSN)(nil)
+	_ encoding.TextUnmarshaler = (*DSN)(nil)
 )
 
 // DSN (data source name) contains information about how to connect to a database. It
@@ -27,6 +31,8 @@ var (
 // the database; in that case the Path is empty. A DSN must have a provider and at
 // least one of a hostname or a path; a port or user info alone is not a host. Any
 // URL fragment (#...) is ignored.
+//
+// String and MarshalText include the password; use Redacted when logging a DSN.
 type DSN struct {
 	Provider string    // The provider indicates the database being connected to.
 	Driver   string    // An additional component of the provider, separated by a + - it indicates what driver to use.
@@ -35,18 +41,37 @@ type DSN struct {
 	Port     uint16    // The port of the database to connect on.
 	Path     string    // The path to the database (or the database name) including the directory.
 	Options  Options   // Any additional connection options for the database.
+
+	rawPath  string // The escaped Path from Parse, kept only if it differs from the default escaping (e.g. %2F).
+	zeroPort bool   // True if Parse found an explicit port 0, so that String keeps it.
 }
 
 // Contains user or machine login credentials.
 type UserInfo struct {
 	Username string
 	Password string
+
+	emptyPassword bool // True if Parse found an empty password (user:@host), so that String keeps the colon.
 }
 
+// Parse parses a DSN string. A DSN with no provider, or with neither a hostname nor a
+// path, returns ErrCannotParseDSN; an invalid port returns ErrCannotParsePort. Errors
+// from net/url are joined to the returned error, without the DSN itself, so that a
+// password is not included in the error message.
 func Parse(dsn string) (_ *DSN, err error) {
 	var uri *url.URL
 	if uri, err = url.Parse(dsn); err != nil {
-		return nil, ErrCannotParseDSN
+		// Unwrap the *url.Error, whose message includes the DSN and so any password.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err
+		}
+
+		// net/url does not export an error for an invalid port, so check the message.
+		if strings.Contains(err.Error(), "invalid port") {
+			return nil, errors.Join(ErrCannotParsePort, err)
+		}
+		return nil, errors.Join(ErrCannotParseDSN, err)
 	}
 
 	if uri.Scheme == "" || (uri.Hostname() == "" && uri.Path == "") {
@@ -54,8 +79,9 @@ func Parse(dsn string) (_ *DSN, err error) {
 	}
 
 	d := &DSN{
-		Host: uri.Hostname(),
-		Path: strings.TrimPrefix(uri.Path, "/"),
+		Host:    uri.Hostname(),
+		Path:    strings.TrimPrefix(uri.Path, "/"),
+		rawPath: strings.TrimPrefix(uri.RawPath, "/"),
 	}
 
 	scheme := strings.Split(uri.Scheme, "+")
@@ -70,84 +96,116 @@ func Parse(dsn string) (_ *DSN, err error) {
 	}
 
 	if user := uri.User; user != nil {
-		d.User = &UserInfo{
-			Username: user.Username(),
-		}
-		d.User.Password, _ = user.Password()
+		var hasPassword bool
+		d.User = &UserInfo{Username: user.Username()}
+		d.User.Password, hasPassword = user.Password()
+		d.User.emptyPassword = hasPassword && d.User.Password == ""
 	}
 
 	if port := uri.Port(); port != "" {
 		var portNumber uint64
 		if portNumber, err = strconv.ParseUint(port, 10, 16); err != nil {
-			return nil, ErrCannotParsePort
+			return nil, errors.Join(ErrCannotParsePort, err)
 		}
 		d.Port = uint16(portNumber)
+		d.zeroPort = portNumber == 0
 	}
 
 	if params := uri.Query(); len(params) > 0 {
+		// Option keys are case-insensitive, so if keys differ only in case the last
+		// key in sorted order wins; sorting makes the result deterministic. Only the
+		// first value of a key that is repeated is kept.
 		d.Options = make(Options, len(params))
-		for key := range params {
-			d.Options[key] = params.Get(key)
+		for _, key := range slices.Sorted(maps.Keys(params)) {
+			d.Options.Set(key, params.Get(key))
 		}
 	}
 
 	return d, nil
 }
 
+// String returns the DSN as a URL string, including any password. A Driver without a
+// Provider is not included, so that it is not parsed back as the Provider.
 func (d *DSN) String() string {
-	u := &url.URL{
-		Scheme:   d.scheme(),
-		User:     d.userinfo(),
-		Host:     d.hostport(),
-		Path:     d.Path,
-		RawQuery: d.rawquery(),
+	if d == nil {
+		return ""
 	}
-
-	if d.Host == "" {
-		u.Path = "/" + d.Path
-	}
-
-	return u.String()
+	return d.url(false).String()
 }
 
+// Redacted is like String but replaces any password with "xxxxx", in the same way as
+// url.URL.Redacted. Only the password in the user info is redacted, not option values.
+func (d *DSN) Redacted() string {
+	if d == nil {
+		return ""
+	}
+	return d.url(true).String()
+}
+
+// MarshalText implements encoding.TextMarshaler. Like String, it includes any password.
+func (d *DSN) MarshalText() ([]byte, error) {
+	return []byte(d.String()), nil
+}
+
+// UnmarshalText implements encoding.TextUnmarshaler by parsing the text with Parse.
+func (d *DSN) UnmarshalText(text []byte) error {
+	parsed, err := Parse(string(text))
+	if err != nil {
+		return err
+	}
+	*d = *parsed
+	return nil
+}
+
+// Clone returns a deep copy of the DSN. A nil DSN returns nil, and nil Options stay nil.
 func (d *DSN) Clone() *DSN {
-	clone := &DSN{
-		Provider: d.Provider,
-		Driver:   d.Driver,
-		User:     d.User,
-		Host:     d.Host,
-		Port:     d.Port,
-		Path:     d.Path,
+	if d == nil {
+		return nil
 	}
 
+	clone := *d
 	if d.User != nil {
-		clone.User = &UserInfo{
-			Username: d.User.Username,
-			Password: d.User.Password,
-		}
+		user := *d.User
+		clone.User = &user
 	}
-
-	clone.Options = make(Options, len(d.Options))
-	for key, val := range d.Options {
-		clone.Options[key] = val
-	}
-
-	return clone
+	clone.Options = maps.Clone(d.Options)
+	return &clone
 }
 
-// Sets the given option on the DSN.
-func (d *DSN) Set(key string, value any) {
-	if d.Options == nil {
-		d.Options = make(Options)
+// Equal reports whether d and other describe the same DSN. Option keys are compared
+// regardless of case, nil and empty Options are equal, and a nil User is equal to an
+// empty one. Providers are compared exactly; use IsProvider to match provider aliases.
+func (d *DSN) Equal(other *DSN) bool {
+	if d == nil || other == nil {
+		return d == other
 	}
+
+	return d.Provider == other.Provider &&
+		d.Driver == other.Driver &&
+		d.User.equal(other.User) &&
+		d.Host == other.Host &&
+		d.Port == other.Port &&
+		d.zeroPort == other.zeroPort &&
+		d.escapedPath() == other.escapedPath() &&
+		d.Options.equal(other.Options)
+}
+
+// IsProvider reports whether the DSN's provider is the given provider, ignoring case
+// and treating aliases such as "postgres" and "postgresql" as the same provider.
+func (d *DSN) IsProvider(provider string) bool {
+	if d == nil {
+		return false
+	}
+	return canonicalProvider(d.Provider) == canonicalProvider(provider)
+}
+
+// Sets the given option on the DSN, replacing any option whose key differs only in case.
+func (d *DSN) Set(key string, value any) {
 	d.Options.Set(key, value)
 }
 
-// Gets the given option from the DSN.
+// Gets the given option from the DSN, ignoring the case of the key.
 func (d *DSN) Get(key string) (string, bool) {
-	if d.Options == nil {
-		return "", false
-	}
 	return d.Options.Get(key)
 }
 
@@ -167,29 +225,48 @@ func (d *DSN) FileURI() string {
 	return u.String()
 }
 
+// ReadOnly returns true iff the readonly option is set and is true.
 func (d *DSN) ReadOnly() bool {
-	if d.Options == nil {
-		return false
-	}
 	return d.Options.ReadOnly()
+}
+
+// Returns the DSN as a URL; url.URL.String uses EscapedPath, which keeps the escaping
+// from Parse (rawPath) if it is still a valid encoding of Path.
+func (d *DSN) url(redact bool) *url.URL {
+	u := &url.URL{
+		Scheme:   d.scheme(),
+		User:     d.userinfo(redact),
+		Host:     d.hostport(),
+		Path:     d.Path,
+		RawPath:  d.rawPath,
+		RawQuery: d.rawquery(),
+	}
+
+	if d.Host == "" {
+		u.Path = "/" + d.Path
+		if d.rawPath != "" {
+			u.RawPath = "/" + d.rawPath
+		}
+	}
+
+	return u
 }
 
 func (d *DSN) scheme() string {
 	switch {
-	case d.Provider != "" && d.Driver != "":
-		return d.Provider + "+" + d.Driver
-	case d.Provider != "":
-		return d.Provider
-	case d.Driver != "":
-		return d.Driver
-	default:
+	case d.Provider == "":
+		// Drop a driver without a provider so that it is not parsed as the provider.
 		return ""
+	case d.Driver != "":
+		return d.Provider + "+" + d.Driver
+	default:
+		return d.Provider
 	}
 }
 
 // Returns the host and port for the URL authority, wrapping IPv6 hosts in brackets.
 func (d *DSN) hostport() string {
-	if d.Port != 0 {
+	if d.Port != 0 || d.zeroPort {
 		return net.JoinHostPort(d.Host, strconv.FormatUint(uint64(d.Port), 10))
 	}
 	if strings.Contains(d.Host, ":") {
@@ -198,16 +275,27 @@ func (d *DSN) hostport() string {
 	return d.Host
 }
 
-func (d *DSN) userinfo() *url.Userinfo {
-	if d.User != nil {
-		if d.User.Password != "" {
-			return url.UserPassword(d.User.Username, d.User.Password)
+func (d *DSN) userinfo(redact bool) *url.Userinfo {
+	if d.User == nil {
+		return nil
+	}
+
+	if d.User.Password != "" || d.User.emptyPassword {
+		password := d.User.Password
+		if redact {
+			password = "xxxxx"
 		}
-		if d.User.Username != "" {
-			return url.User(d.User.Username)
-		}
+		return url.UserPassword(d.User.Username, password)
+	}
+
+	if d.User.Username != "" {
+		return url.User(d.User.Username)
 	}
 	return nil
+}
+
+func (d *DSN) escapedPath() string {
+	return (&url.URL{Path: d.Path, RawPath: d.rawPath}).EscapedPath()
 }
 
 func (d *DSN) rawquery() string {
@@ -219,4 +307,15 @@ func (d *DSN) rawquery() string {
 		return query.Encode()
 	}
 	return ""
+}
+
+func (u *UserInfo) equal(other *UserInfo) bool {
+	var a, b UserInfo
+	if u != nil {
+		a = *u
+	}
+	if other != nil {
+		b = *other
+	}
+	return a == b
 }
